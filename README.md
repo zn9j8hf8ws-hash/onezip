@@ -1,10 +1,12 @@
+<p align="center"><img src="docs/icon.png" width="128" alt="OneZip 图标"></p>
+
 # OneZip
 
 **一款个人自用的 macOS 原生解压缩工具。** 界面与操作习惯参考常见的 macOS 解压软件，底层直接调用内置的官方 `7zz` 与 `unar`，不依赖 Homebrew、不安装守护进程，也没有任何第三方 Swift 框架。
 
 - 语言 / 框架：Swift、SwiftUI + AppKit
 - 最低系统：macOS 14 Sonoma
-- 当前版本：0.6.9（Build 17）
+- 当前版本：0.7.0（Build 18）
 - 架构：Apple Silicon（arm64）
 - 定位：个人使用、非商业发布，无内购、无试用计时、无功能锁
 
