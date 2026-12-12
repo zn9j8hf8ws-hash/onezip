@@ -1,0 +1,8 @@
+.build/
+dist/
+.DS_Store
+*.xcuserstate
+xcuserdata/
+
+# 本地开发清单，不公开
+Untitled.txt
