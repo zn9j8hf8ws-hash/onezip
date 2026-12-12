@@ -123,6 +123,11 @@ xattr -dr com.apple.quarantine /Applications/OneZip.app
 open /Applications/OneZip.app
 ```
 
+Release 里的安装包使用临时签名（ad-hoc），不含任何开发者证书信息，因此：
+
+- 主应用功能完整可用，Finder 右键与 QuickLook 扩展不会加载；
+- 需要扩展时，按 [Finder 与 QuickLook 扩展](#finder-与-quicklook-扩展) 用自己的 Team ID 重新构建并签名即可。
+
 ---
 
 ## 从源码构建
