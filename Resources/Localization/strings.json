@@ -866,6 +866,7 @@
     "此压缩包已加密，请先输入密码后再预览。": "This archive is encrypted. Enter the password before previewing.",
     "此压缩包需要密码。": "This archive requires a password.",
     "此操作不可撤销：主密码会被移除，密码本中的全部密码都会删除。": "This cannot be undone: the master password is removed and all Password Book entries are deleted.",
+    "空文件夹": "Empty Folder",
     "此文件夹为空": "This Folder Is Empty",
     "此文件暂不支持悬浮预览。": "Hover preview is not supported for this file.",
     "此文件类型不支持快速预览，可右键“打开”或在解压后用其他应用查看。": "This file type does not support Quick Look. Right-click “Open” or view it with another app after extraction.",

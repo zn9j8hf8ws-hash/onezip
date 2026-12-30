@@ -555,10 +555,11 @@ struct MainWindowView: View {
                 case .icons:
                     ArchiveCollectionBrowser(model: model)
                 case .columns:
-                    ArchiveBrowserView(model: model)
+                    ArchiveColumnsView(model: model)
+                        .padding(.top, 10)
                 }
 
-                if model.visibleEntries.isEmpty {
+                if model.visibleEntries.isEmpty, model.viewMode != .columns {
                     EmptyArchiveView(searching: model.searchActive)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }

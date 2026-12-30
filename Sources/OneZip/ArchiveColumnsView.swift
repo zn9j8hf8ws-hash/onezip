@@ -1,0 +1,1526 @@
+import AppKit
+import OneZipCore
+import SwiftUI
+
+extension Notification.Name {
+    static let oneZipColumnsArrowKey = Notification.Name("oneZipColumnsArrowKey")
+}
+
+struct ArchiveColumnsView: NSViewRepresentable {
+    @ObservedObject var model: AppModel
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(model: model)
+    }
+
+    func makeNSView(context: Context) -> ArchiveColumnsContainerView {
+        let container = ArchiveColumnsContainerView()
+        container.coordinator = context.coordinator
+        context.coordinator.attach(container)
+        return container
+    }
+
+    func updateNSView(_ view: ArchiveColumnsContainerView, context: Context) {
+        context.coordinator.update(model: model)
+    }
+
+    static func dismantleNSView(
+        _ nsView: ArchiveColumnsContainerView,
+        coordinator: Coordinator
+    ) {
+        coordinator.detach()
+        nsView.coordinator = nil
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate {
+        private weak var model: AppModel?
+        private weak var container: ArchiveColumnsContainerView?
+
+        private var entries: [ArchiveEntry] = []
+        private var children: [String: [ArchiveEntry]] = [:]
+        private var directoryPaths: Set<String> = []
+        private var archivePath: String?
+        private var searchActive = false
+
+        private var columnViews: [String: ArchiveColumnView] = [:]
+        private var orderedColumns: [ArchiveColumnView] = []
+        private var columnOwners: [ObjectIdentifier: ArchiveColumnView] = [:]
+
+        private let promiseStore = ArchivePromiseStore()
+        private var contextMenuController: ArchiveContextMenuController?
+        private var arrowObserver: NSObjectProtocol?
+        private var ignoreSelectionChanges = false
+        private var lastScrollToken = UUID()
+
+        private struct ColumnSpec {
+            let key: String
+            let path: String
+            let entries: [ArchiveEntry]
+            let isSearch: Bool
+            let isLast: Bool
+        }
+
+        init(model: AppModel) {
+            self.model = model
+            self.contextMenuController = ArchiveContextMenuController(model: model)
+            super.init()
+            arrowObserver = NotificationCenter.default.addObserver(
+                forName: .oneZipColumnsArrowKey,
+                object: nil,
+                queue: .main
+            ) { [weak self] notification in
+                MainActor.assumeIsolated {
+                    guard let self,
+                          let keyCode = notification.userInfo?["keyCode"] as? UInt16
+                    else { return }
+                    self.handleArrowKey(keyCode)
+                }
+            }
+        }
+
+        deinit {
+            if let arrowObserver {
+                NotificationCenter.default.removeObserver(arrowObserver)
+            }
+        }
+
+        func attach(_ container: ArchiveColumnsContainerView) {
+            self.container = container
+        }
+
+        func detach() {
+            columnViews.values.forEach { $0.removeFromSuperview() }
+            columnViews.removeAll()
+            orderedColumns.removeAll()
+            columnOwners.removeAll()
+            container = nil
+        }
+
+        func update(model: AppModel) {
+            self.model = model
+            if contextMenuController == nil {
+                contextMenuController = ArchiveContextMenuController(model: model)
+            }
+            guard let container else { return }
+
+            let newArchivePath = model.archive?.url.standardizedFileURL.path
+            let newSearchActive = model.searchActive
+            let newEntries = model.archive?.entries ?? []
+            let dataChanged = newEntries != entries
+                || newSearchActive != searchActive
+                || newArchivePath != archivePath
+
+            if newArchivePath != archivePath {
+                removeAllColumnViews()
+            }
+            archivePath = newArchivePath
+            searchActive = newSearchActive
+            entries = newEntries
+
+            var grouped = Dictionary(grouping: entries, by: \.parentPath)
+            for key in grouped.keys {
+                grouped[key]?.sort(by: Self.entrySort)
+            }
+            children = grouped
+            directoryPaths = Set(entries.filter(\.isDirectory).map(\.path))
+
+            let specs = buildSpecs(model: model)
+            let oldKeys = orderedColumns.map(\.key)
+            let newKeys = specs.map(\.key)
+            let keysChanged = oldKeys != newKeys
+            let shouldScrollToLast = keysChanged
+                && (newKeys.last != oldKeys.last || newKeys.count > oldKeys.count)
+
+            syncColumnViews(specs: specs, forceReload: dataChanged)
+            syncSelectionAndAppearance(model: model)
+
+            if container.bounds.width > 0, container.bounds.height > 0 {
+                layoutColumns(preserveScroll: true, scrollToLast: shouldScrollToLast)
+            }
+            scrollToSelectionIfNeeded(model: model)
+        }
+
+        private static func entrySort(_ left: ArchiveEntry, _ right: ArchiveEntry) -> Bool {
+            if left.isDirectory != right.isDirectory { return left.isDirectory }
+            return left.name.localizedStandardCompare(right.name) == .orderedAscending
+        }
+
+        private func buildSpecs(model: AppModel) -> [ColumnSpec] {
+            if model.searchActive {
+                let query = model.searchText.folding(
+                    options: [.caseInsensitive, .diacriticInsensitive],
+                    locale: .current
+                )
+                let filtered = entries.filter {
+                    $0.path.folding(
+                        options: [.caseInsensitive, .diacriticInsensitive],
+                        locale: .current
+                    ).contains(query)
+                }.sorted(by: Self.entrySort)
+                return [
+                    ColumnSpec(
+                        key: "search",
+                        path: "",
+                        entries: filtered,
+                        isSearch: true,
+                        isLast: true
+                    )
+                ]
+            }
+
+            var prefixes = [""]
+            if !model.currentPath.isEmpty {
+                var accumulated = ""
+                for component in model.currentPath.split(
+                    separator: "/",
+                    omittingEmptySubsequences: true
+                ) {
+                    let piece = String(component)
+                    accumulated = accumulated.isEmpty
+                        ? piece
+                        : accumulated + "/" + piece
+                    guard directoryPaths.contains(accumulated) else { break }
+                    prefixes.append(accumulated)
+                }
+            }
+
+            return prefixes.enumerated().map { index, prefix in
+                ColumnSpec(
+                    key: prefix.isEmpty ? "dir:" : "dir:" + prefix,
+                    path: prefix,
+                    entries: children[prefix, default: []],
+                    isSearch: false,
+                    isLast: index == prefixes.count - 1
+                )
+            }
+        }
+
+        private func removeAllColumnViews() {
+            ignoreSelectionChanges = true
+            for column in columnViews.values {
+                columnOwners.removeValue(forKey: ObjectIdentifier(column.tableView))
+                column.removeFromSuperview()
+            }
+            columnViews.removeAll()
+            orderedColumns.removeAll()
+            ignoreSelectionChanges = false
+        }
+
+        private func syncColumnViews(specs: [ColumnSpec], forceReload: Bool) {
+            ignoreSelectionChanges = true
+            defer { ignoreSelectionChanges = false }
+
+            let newKeySet = Set(specs.map(\.key))
+            for (key, column) in columnViews where !newKeySet.contains(key) {
+                columnOwners.removeValue(forKey: ObjectIdentifier(column.tableView))
+                column.removeFromSuperview()
+                columnViews.removeValue(forKey: key)
+            }
+
+            guard let container else { return }
+            var ordered: [ArchiveColumnView] = []
+            for (index, spec) in specs.enumerated() {
+                let column: ArchiveColumnView
+                let isNew: Bool
+                if let existing = columnViews[spec.key] {
+                    column = existing
+                    isNew = false
+                } else {
+                    column = ArchiveColumnView(key: spec.key)
+                    column.tableView.dataSource = self
+                    column.tableView.delegate = self
+                    column.tableView.columnKey = spec.key
+                    column.onScroll = { [weak self] in
+                        self?.scrollPositionChanged()
+                    }
+                    let table = column.tableView
+                    table.onDoubleClickRow = { [weak self, weak column] row in
+                        guard let self, let column else { return }
+                        self.openRow(row, in: column)
+                    }
+                    table.onRenameRow = { [weak self, weak column] row, point in
+                        guard let self, let column else { return }
+                        self.beginRename(row: row, in: column, at: point)
+                    }
+                    table.onDragEnded = { [weak self] operation in
+                        self?.dragEnded(operation)
+                    }
+                    table.onContextMenu = { [weak self, weak column] row in
+                        guard let self, let column else { return nil }
+                        return self.contextMenu(row: row, in: column)
+                    }
+                    columnViews[spec.key] = column
+                    columnOwners[ObjectIdentifier(table)] = column
+                    container.documentView.addSubview(column)
+                    isNew = true
+                }
+
+                let placeholder: String?
+                if spec.isSearch {
+                    placeholder = spec.entries.isEmpty
+                        ? NSLocalizedString("没有匹配的文件", comment: "")
+                        : nil
+                } else if spec.isLast && spec.entries.isEmpty {
+                    placeholder = NSLocalizedString("空文件夹", comment: "")
+                } else {
+                    placeholder = nil
+                }
+
+                let entriesChanged = isNew
+                    || forceReload
+                    || column.entries != spec.entries
+                    || column.placeholderText != placeholder
+                    || column.isSearch != spec.isSearch
+
+                column.columnIndex = index
+                column.columnPath = spec.path
+                column.isSearch = spec.isSearch
+                column.isLast = spec.isLast
+                column.showsSeparator = index < specs.count - 1
+                column.entries = spec.entries
+                column.placeholderText = placeholder
+                column.hasPlaceholder = placeholder != nil
+
+                if entriesChanged {
+                    column.tableView.reloadData()
+                    column.placeholderLabel.stringValue = placeholder ?? ""
+                    column.placeholderLabel.isHidden = placeholder == nil
+                    column.scrollView.isHidden = placeholder != nil
+                    column.needsLayout = true
+                }
+                ordered.append(column)
+            }
+            orderedColumns = ordered
+        }
+
+        // MARK: - Layout & scroll
+
+        func layoutColumns(preserveScroll: Bool, scrollToLast: Bool) {
+            guard let container else { return }
+            if container.scrollView.frame != container.bounds {
+                container.scrollView.frame = container.bounds
+            }
+            let viewportWidth = container.bounds.width
+            let viewportHeight = container.bounds.height
+            guard viewportWidth > 0, viewportHeight > 0 else { return }
+
+            let count = orderedColumns.count
+            let columnWidth = max(200, viewportWidth / CGFloat(max(count, 5)))
+            let oldX = container.scrollView.contentView.bounds.origin.x
+            var x: CGFloat = 0
+            for column in orderedColumns {
+                column.applyLayout(
+                    frame: NSRect(x: x, y: 0, width: columnWidth, height: viewportHeight)
+                )
+                x += columnWidth
+            }
+            let documentWidth = max(x, viewportWidth)
+            let documentFrame = NSRect(
+                x: 0,
+                y: 0,
+                width: documentWidth,
+                height: viewportHeight
+            )
+            if container.documentView.frame != documentFrame {
+                container.documentView.frame = documentFrame
+            }
+
+            let clip = container.scrollView.contentView
+            let maxX = max(0, documentWidth - clip.bounds.width)
+            let targetX: CGFloat
+            if scrollToLast {
+                targetX = maxX
+            } else if preserveScroll {
+                targetX = min(max(0, oldX), maxX)
+            } else {
+                targetX = 0
+            }
+            if abs(clip.bounds.origin.x - targetX) > 0.5 || abs(clip.bounds.origin.y) > 0.5 {
+                clip.scroll(to: NSPoint(x: targetX, y: 0))
+                container.scrollView.reflectScrolledClipView(clip)
+            }
+        }
+
+        func scrollPositionChanged() {
+            guard let model, let container else { return }
+            let outer = container.scrollView.contentView.bounds.origin
+            let lastY = orderedColumns.last?.scrollView.contentView.bounds.origin.y ?? 0
+            model.currentScrollPoint = NSPoint(x: outer.x, y: lastY)
+        }
+
+        func windowFocusChanged() {
+            refreshAppearance()
+        }
+
+        private func scrollToSelectionIfNeeded(model: AppModel) {
+            guard lastScrollToken != model.scrollRequestToken else { return }
+            lastScrollToken = model.scrollRequestToken
+            guard let container else { return }
+
+            if model.restoredScrollPoint != .zero {
+                let clip = container.scrollView.contentView
+                let maxX = max(0, container.documentView.frame.width - clip.bounds.width)
+                let x = min(max(0, model.restoredScrollPoint.x), maxX)
+                clip.scroll(to: NSPoint(x: x, y: 0))
+                container.scrollView.reflectScrolledClipView(clip)
+                if let last = orderedColumns.last {
+                    let columnClip = last.scrollView.contentView
+                    let maxY = max(0, last.tableView.frame.height - columnClip.bounds.height)
+                    let y = min(max(0, model.restoredScrollPoint.y), maxY)
+                    columnClip.scroll(to: NSPoint(x: 0, y: y))
+                    last.scrollView.reflectScrolledClipView(columnClip)
+                }
+                model.currentScrollPoint = model.restoredScrollPoint
+            } else {
+                scrollSelectionIntoView()
+            }
+        }
+
+        private func scrollSelectionIntoView() {
+            guard let model, let container else { return }
+            for column in orderedColumns {
+                guard let row = column.entries.firstIndex(where: {
+                    model.selection.contains($0.id)
+                }) else { continue }
+                column.tableView.scrollRowToVisible(row)
+                let outer = container.scrollView
+                let clip = outer.contentView
+                let visible = clip.bounds
+                let frame = column.frame
+                if frame.minX < visible.minX {
+                    clip.scroll(to: NSPoint(x: max(0, frame.minX), y: 0))
+                    outer.reflectScrolledClipView(clip)
+                } else if frame.maxX > visible.maxX {
+                    let maxX = max(0, container.documentView.frame.width - visible.width)
+                    let x = min(maxX, frame.maxX - visible.width)
+                    clip.scroll(to: NSPoint(x: max(0, x), y: 0))
+                    outer.reflectScrolledClipView(clip)
+                }
+                return
+            }
+        }
+
+        // MARK: - Selection & appearance
+
+        private func syncSelectionAndAppearance(model: AppModel) {
+            ignoreSelectionChanges = true
+            for column in orderedColumns {
+                let selectedRows = IndexSet(
+                    column.entries.enumerated().compactMap { index, entry in
+                        model.selection.contains(entry.id) ? index : nil
+                    }
+                )
+                if column.tableView.selectedRowIndexes != selectedRows {
+                    column.tableView.selectRowIndexes(
+                        selectedRows,
+                        byExtendingSelection: false
+                    )
+                }
+            }
+            ignoreSelectionChanges = false
+            refreshAppearance()
+        }
+
+        private func refreshAppearance() {
+            guard let model else { return }
+            let selection = model.selection
+            let currentPath = model.currentPath
+            let isKeyWindow = container?.window?.isKeyWindow ?? true
+            for column in orderedColumns {
+                column.refreshAppearance(
+                    selection: selection,
+                    currentPath: currentPath,
+                    isKeyWindow: isKeyWindow
+                )
+            }
+        }
+
+        nonisolated static func isPathRow(path: String, currentPath: String) -> Bool {
+            guard !path.isEmpty, !currentPath.isEmpty else { return false }
+            return currentPath == path || currentPath.hasPrefix(path + "/")
+        }
+
+        private func applySelection(from table: ArchiveColumnTableView) {
+            guard !ignoreSelectionChanges,
+                  let model,
+                  let column = columnOwner(for: table)
+            else { return }
+
+            let selectedEntries = table.selectedRowIndexes.compactMap { index in
+                column.entries.indices.contains(index) ? column.entries[index] : nil
+            }
+            let clickedRow = table.lastClickedRow
+            let clickedEntry = column.entries.indices.contains(clickedRow)
+                ? column.entries[clickedRow]
+                : nil
+
+            if selectedEntries.isEmpty {
+                model.selection = []
+                model.noteSelectionInteraction(anchor: nil)
+                if let clicked = clickedEntry,
+                   clicked.isDirectory,
+                   model.currentPath == clicked.path {
+                    model.currentPath = column.columnPath
+                }
+                return
+            }
+
+            let selectedPaths = Set(selectedEntries.map(\.path))
+            if column.isSearch {
+                model.selection = selectedPaths
+                model.noteSelectionInteraction(
+                    anchor: clickedEntry?.id ?? selectedEntries.last?.id
+                )
+                return
+            }
+
+            if !column.isLast {
+                guard let target = clickedEntry ?? selectedEntries.first,
+                      let row = column.entries.firstIndex(where: { $0.id == target.id })
+                else { return }
+                ignoreSelectionChanges = true
+                table.selectRowIndexes(
+                    IndexSet(integer: row),
+                    byExtendingSelection: false
+                )
+                ignoreSelectionChanges = false
+                model.selection = [target.id]
+                model.noteSelectionInteraction(anchor: target.id)
+                model.currentPath = target.isDirectory
+                    ? target.path
+                    : column.columnPath
+                return
+            }
+
+            model.selection = selectedPaths
+            if let clicked = clickedEntry {
+                model.noteSelectionInteraction(anchor: clicked.id)
+                if clicked.isDirectory && selectedPaths.contains(clicked.path) {
+                    model.currentPath = clicked.path
+                } else {
+                    model.currentPath = column.columnPath
+                }
+            } else {
+                model.noteSelectionInteraction(anchor: selectedEntries.last?.id)
+                model.currentPath = column.columnPath
+            }
+        }
+
+        private func columnOwner(for table: NSTableView) -> ArchiveColumnView? {
+            columnOwners[ObjectIdentifier(table)]
+        }
+
+        // MARK: - Row actions
+
+        private func openRow(_ row: Int, in column: ArchiveColumnView) {
+            guard let model, column.entries.indices.contains(row) else { return }
+            model.enter(column.entries[row])
+        }
+
+        private func beginRename(
+            row: Int,
+            in column: ArchiveColumnView,
+            at screenPoint: NSPoint
+        ) {
+            guard let model,
+                  model.canEditCurrentArchive,
+                  !model.isBusy,
+                  column.entries.indices.contains(row)
+            else { return }
+            let entry = column.entries[row]
+            model.selection = [entry.id]
+            model.beginInlineRename(entry, at: screenPoint)
+        }
+
+        private func dragEnded(_ operation: NSDragOperation) {
+            guard let model else { return }
+            if operation.contains(.delete) {
+                model.deleteSelectedEntries()
+            } else if operation.isEmpty {
+                model.cancelPendingDragPreparations()
+            }
+            model.endInternalDrag()
+        }
+
+        private func contextMenu(row: Int?, in column: ArchiveColumnView) -> NSMenu? {
+            guard let model else { return nil }
+            guard let row, column.entries.indices.contains(row) else {
+                model.selection = []
+                return contextMenuController?.menu(for: nil)
+            }
+            let entry = column.entries[row]
+            if !model.selection.contains(entry.id) {
+                model.selection = [entry.id]
+            }
+            return contextMenuController?.menu(for: entry)
+        }
+
+        private func handleArrowKey(_ keyCode: UInt16) {
+            guard let model, !model.searchActive, model.archive != nil else { return }
+            if keyCode == 124 {
+                // → 进入文件夹
+                guard let folder = model.visibleEntries.first(where: {
+                    model.selection.contains($0.id) && $0.isDirectory
+                }) ?? model.selectedEntries.first(where: \.isDirectory) else { return }
+                model.selection = [folder.id]
+                model.currentPath = folder.path
+            } else if keyCode == 123 {
+                // ← 返回上级，并在上一级选中当前文件夹
+                let oldPath = model.currentPath
+                guard !oldPath.isEmpty else { return }
+                let parentPath = (oldPath as NSString).deletingLastPathComponent
+                model.navigate(to: parentPath)
+                if !parentPath.isEmpty,
+                   let folder = model.archive?.entries.first(where: {
+                       $0.path == parentPath && $0.isDirectory
+                   }) {
+                    model.selection = [folder.id]
+                    model.noteSelectionInteraction(anchor: folder.id)
+                }
+                model.requestScrollToSelection()
+            }
+        }
+
+        // MARK: - NSTableViewDataSource
+
+        func numberOfRows(in tableView: NSTableView) -> Int {
+            columnOwner(for: tableView)?.entries.count ?? 0
+        }
+
+        func tableView(
+            _ tableView: NSTableView,
+            pasteboardWriterForRow row: Int
+        ) -> NSPasteboardWriting? {
+            guard let model,
+                  let archive = model.archive,
+                  let column = columnOwner(for: tableView),
+                  column.entries.indices.contains(row)
+            else { return nil }
+            return promiseStore.provider(
+                for: column.entries[row],
+                archive: archive,
+                model: model
+            )
+        }
+
+        // MARK: - NSTableViewDelegate
+
+        func tableView(
+            _ tableView: NSTableView,
+            viewFor tableColumn: NSTableColumn?,
+            row: Int
+        ) -> NSView? {
+            guard let model,
+                  let column = columnOwner(for: tableView),
+                  column.entries.indices.contains(row)
+            else { return nil }
+            let identifier = NSUserInterfaceItemIdentifier("ArchiveColumnCell")
+            let cell: ArchiveColumnCellView
+            if let reused = tableView.makeView(withIdentifier: identifier, owner: nil)
+                as? ArchiveColumnCellView {
+                cell = reused
+            } else {
+                cell = ArchiveColumnCellView(frame: .zero)
+                cell.identifier = identifier
+            }
+            let entry = column.entries[row]
+            let isSelected = model.selection.contains(entry.id)
+            let isPathRow = !column.isSearch
+                && entry.isDirectory
+                && !isSelected
+                && Self.isPathRow(path: entry.path, currentPath: model.currentPath)
+            let displayName = column.isSearch ? entry.displayPath : entry.displayName
+            cell.configure(
+                entry: entry,
+                displayName: displayName,
+                isSelected: isSelected,
+                isPathRow: isPathRow,
+                isKeyWindow: tableView.window?.isKeyWindow ?? true,
+                model: model
+            )
+            return cell
+        }
+
+        func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
+            ArchiveColumnRowView()
+        }
+
+        func tableView(
+            _ tableView: NSTableView,
+            didAdd rowView: NSTableRowView,
+            forRow row: Int
+        ) {
+            guard let model,
+                  let column = columnOwner(for: tableView),
+                  column.entries.indices.contains(row),
+                  let rowView = rowView as? ArchiveColumnRowView
+            else { return }
+            let entry = column.entries[row]
+            let isSelected = model.selection.contains(entry.id)
+            rowView.isSelectedRow = isSelected
+            rowView.isPathRow = !column.isSearch
+                && entry.isDirectory
+                && !isSelected
+                && Self.isPathRow(path: entry.path, currentPath: model.currentPath)
+            rowView.needsDisplay = true
+        }
+
+        func tableViewSelectionDidChange(_ notification: Notification) {
+            guard !ignoreSelectionChanges,
+                  let table = notification.object as? ArchiveColumnTableView
+            else { return }
+            applySelection(from: table)
+        }
+
+        func tableView(
+            _ tableView: NSTableView,
+            validateDrop info: NSDraggingInfo,
+            proposedRow row: Int,
+            proposedDropOperation dropOperation: NSTableView.DropOperation
+        ) -> NSDragOperation {
+            guard let model,
+                  let archive = model.archive,
+                  let column = columnOwner(for: tableView),
+                  !column.isSearch,
+                  model.canEditCurrentArchive,
+                  let payload = model.activeInternalDrag,
+                  payload.archivePath == archive.url.standardizedFileURL.path
+            else { return [] }
+
+            if column.entries.indices.contains(row), column.entries[row].isDirectory {
+                tableView.setDropRow(row, dropOperation: .on)
+            } else {
+                tableView.setDropRow(-1, dropOperation: .on)
+            }
+            return NSEvent.modifierFlags.contains(.option) ? .copy : .move
+        }
+
+        func tableView(
+            _ tableView: NSTableView,
+            draggingSession session: NSDraggingSession,
+            willBeginAt screenPoint: NSPoint,
+            forRowIndexes rowIndexes: IndexSet
+        ) {
+            guard let model,
+                  let archive = model.archive,
+                  let column = columnOwner(for: tableView)
+            else { return }
+            let rows = rowIndexes.compactMap { index -> ArchiveEntry? in
+                column.entries.indices.contains(index) ? column.entries[index] : nil
+            }
+            guard !rows.isEmpty else { return }
+            let paths = rows.map(\.path)
+            if model.selection != Set(paths) {
+                model.selection = Set(paths)
+                model.noteSelectionInteraction(anchor: paths.first)
+            }
+            model.beginInternalDrag(archive: archive, paths: paths)
+            ArchiveDragPasteboard.mark(session.draggingPasteboard)
+        }
+
+        func tableView(
+            _ tableView: NSTableView,
+            acceptDrop info: NSDraggingInfo,
+            row: Int,
+            dropOperation: NSTableView.DropOperation
+        ) -> Bool {
+            guard let model,
+                  let archive = model.archive,
+                  let column = columnOwner(for: tableView),
+                  !column.isSearch,
+                  archive.url.standardizedFileURL.path
+                    == model.archive?.url.standardizedFileURL.path,
+                  let payload = model.activeInternalDrag
+            else { return false }
+
+            let destinationPath: String
+            if dropOperation == .on,
+               column.entries.indices.contains(row),
+               column.entries[row].isDirectory {
+                destinationPath = column.entries[row].path
+            } else {
+                destinationPath = column.columnPath
+            }
+            model.transferArchiveEntries(
+                payload.entryPaths,
+                to: destinationPath,
+                copy: NSEvent.modifierFlags.contains(.option),
+                archive: archive
+            )
+            return true
+        }
+    }
+}
+
+@MainActor
+final class ArchiveColumnsContainerView: NSView {
+    weak var coordinator: ArchiveColumnsView.Coordinator?
+    let scrollView = NSScrollView()
+    let documentView = ArchiveColumnsDocumentView()
+
+    private var clipObserver: NSObjectProtocol?
+    private var windowObservers: [NSObjectProtocol] = []
+    private var isLayingOut = false
+
+    override var isFlipped: Bool { true }
+
+    init() {
+        super.init(frame: .zero)
+        scrollView.hasHorizontalScroller = true
+        scrollView.hasVerticalScroller = false
+        scrollView.autohidesScrollers = true
+        scrollView.scrollerStyle = .overlay
+        scrollView.drawsBackground = false
+        scrollView.backgroundColor = .clear
+        scrollView.borderType = .noBorder
+        scrollView.horizontalScrollElasticity = .automatic
+        scrollView.verticalScrollElasticity = .none
+        scrollView.contentView.drawsBackground = false
+        scrollView.documentView = documentView
+        addSubview(scrollView)
+
+        let clip = scrollView.contentView
+        clip.postsBoundsChangedNotifications = true
+        clipObserver = NotificationCenter.default.addObserver(
+            forName: NSView.boundsDidChangeNotification,
+            object: clip,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.coordinator?.scrollPositionChanged()
+            }
+        }
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    deinit {
+        if let clipObserver {
+            NotificationCenter.default.removeObserver(clipObserver)
+        }
+        windowObservers.forEach { NotificationCenter.default.removeObserver($0) }
+    }
+
+    override func layout() {
+        super.layout()
+        guard !isLayingOut else { return }
+        isLayingOut = true
+        scrollView.frame = bounds
+        coordinator?.layoutColumns(preserveScroll: true, scrollToLast: false)
+        isLayingOut = false
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        installWindowObservers()
+        coordinator?.windowFocusChanged()
+    }
+
+    private func installWindowObservers() {
+        windowObservers.forEach { NotificationCenter.default.removeObserver($0) }
+        windowObservers.removeAll()
+        guard let window else { return }
+        let center = NotificationCenter.default
+        windowObservers.append(
+            center.addObserver(
+                forName: NSWindow.didBecomeKeyNotification,
+                object: window,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.coordinator?.windowFocusChanged()
+                }
+            }
+        )
+        windowObservers.append(
+            center.addObserver(
+                forName: NSWindow.didResignKeyNotification,
+                object: window,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.coordinator?.windowFocusChanged()
+                }
+            }
+        )
+    }
+}
+
+final class ArchiveColumnsDocumentView: NSView {
+    override var isFlipped: Bool { true }
+    override var isOpaque: Bool { false }
+}
+
+@MainActor
+final class ArchiveColumnView: NSView {
+    let key: String
+    let scrollView = NSScrollView()
+    let tableView = ArchiveColumnTableView()
+    let placeholderLabel = NSTextField(labelWithString: "")
+
+    var columnPath = ""
+    var columnIndex = 0
+    var entries: [ArchiveEntry] = []
+    var isSearch = false
+    var isLast = true
+    var showsSeparator = false {
+        didSet {
+            if oldValue != showsSeparator {
+                needsDisplay = true
+            }
+        }
+    }
+    var placeholderText: String?
+    var hasPlaceholder = false
+    var onScroll: (() -> Void)?
+
+    private var scrollObserver: NSObjectProtocol?
+    private let padding: CGFloat = 8
+    private let rowHeight: CGFloat = 34
+    private let rowSpacing: CGFloat = 2
+
+    override var isFlipped: Bool { true }
+    override var isOpaque: Bool { false }
+
+    init(key: String) {
+        self.key = key
+        super.init(frame: .zero)
+
+        scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = false
+        scrollView.autohidesScrollers = true
+        scrollView.scrollerStyle = .overlay
+        scrollView.drawsBackground = false
+        scrollView.backgroundColor = .clear
+        scrollView.borderType = .noBorder
+        scrollView.contentView.drawsBackground = false
+
+        tableView.headerView = nil
+        tableView.rowHeight = rowHeight
+        tableView.intercellSpacing = NSSize(width: 0, height: rowSpacing)
+        tableView.backgroundColor = .clear
+        tableView.selectionHighlightStyle = .none
+        tableView.allowsMultipleSelection = true
+        tableView.allowsEmptySelection = true
+        tableView.allowsColumnReordering = false
+        tableView.allowsColumnResizing = false
+        tableView.allowsColumnSelection = false
+        tableView.columnAutoresizingStyle = .noColumnAutoresizing
+        tableView.gridStyleMask = []
+        tableView.usesAlternatingRowBackgroundColors = false
+        tableView.style = .plain
+        tableView.focusRingType = .none
+        tableView.setDraggingSourceOperationMask([.copy, .move], forLocal: true)
+        tableView.setDraggingSourceOperationMask([.copy, .delete], forLocal: false)
+        tableView.registerForDraggedTypes([ArchiveDragPasteboard.type])
+
+        let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("ColumnItem"))
+        column.resizingMask = []
+        tableView.addTableColumn(column)
+        scrollView.documentView = tableView
+        addSubview(scrollView)
+
+        placeholderLabel.font = .systemFont(ofSize: 13)
+        placeholderLabel.textColor = .secondaryLabelColor
+        placeholderLabel.alignment = .center
+        placeholderLabel.drawsBackground = false
+        placeholderLabel.isBordered = false
+        placeholderLabel.isEditable = false
+        placeholderLabel.isSelectable = false
+        placeholderLabel.isHidden = true
+        addSubview(placeholderLabel)
+
+        let clip = scrollView.contentView
+        clip.postsBoundsChangedNotifications = true
+        scrollObserver = NotificationCenter.default.addObserver(
+            forName: NSView.boundsDidChangeNotification,
+            object: clip,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.onScroll?()
+            }
+        }
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    deinit {
+        if let scrollObserver {
+            NotificationCenter.default.removeObserver(scrollObserver)
+        }
+    }
+
+    func applyLayout(frame newFrame: NSRect) {
+        if self.frame != newFrame {
+            self.frame = newFrame
+        }
+        layoutContent()
+    }
+
+    override func layout() {
+        super.layout()
+        layoutContent()
+    }
+
+    private func layoutContent() {
+        let width = bounds.width
+        let height = bounds.height
+        guard width > 0, height > 0 else { return }
+
+        let innerWidth = max(0, width - padding * 2)
+        let scrollFrame = NSRect(x: padding, y: 0, width: innerWidth, height: height)
+        if scrollView.frame != scrollFrame {
+            scrollView.frame = scrollFrame
+        }
+
+        let rowTotal = CGFloat(entries.count) * (rowHeight + rowSpacing)
+        let contentHeight = max(height, rowTotal + 8)
+        let tableFrame = NSRect(x: 0, y: 0, width: innerWidth, height: contentHeight)
+        if tableView.frame != tableFrame {
+            tableView.frame = tableFrame
+        }
+        if let tableColumn = tableView.tableColumns.first,
+           abs(tableColumn.width - innerWidth) > 0.5 {
+            tableColumn.width = innerWidth
+        }
+
+        placeholderLabel.sizeToFit()
+        let labelSize = placeholderLabel.frame.size
+        placeholderLabel.frame = NSRect(
+            x: (width - labelSize.width) / 2,
+            y: (height - labelSize.height) / 2,
+            width: labelSize.width,
+            height: labelSize.height
+        )
+
+        if scrollView.contentView.bounds.origin.y > max(0, contentHeight - height) {
+            let columnClip = scrollView.contentView
+            columnClip.scroll(
+                to: NSPoint(x: 0, y: max(0, contentHeight - height))
+            )
+            scrollView.reflectScrolledClipView(columnClip)
+        }
+    }
+
+    func refreshAppearance(
+        selection: Set<String>,
+        currentPath: String,
+        isKeyWindow: Bool
+    ) {
+        let count = tableView.numberOfRows
+        guard count > 0 else { return }
+        for row in 0..<min(count, entries.count) {
+            let entry = entries[row]
+            let isSelected = selection.contains(entry.id)
+            let isPathRow = !isSearch
+                && entry.isDirectory
+                && !isSelected
+                && ArchiveColumnsView.Coordinator.isPathRow(
+                    path: entry.path,
+                    currentPath: currentPath
+                )
+            if let rowView = tableView.rowView(atRow: row, makeIfNecessary: false)
+                as? ArchiveColumnRowView {
+                rowView.isSelectedRow = isSelected
+                rowView.isPathRow = isPathRow
+                rowView.needsDisplay = true
+            }
+            if let cell = tableView.view(atColumn: 0, row: row, makeIfNecessary: false)
+                as? ArchiveColumnCellView {
+                cell.applyStyle(
+                    isSelected: isSelected,
+                    isPathRow: isPathRow,
+                    isKeyWindow: isKeyWindow
+                )
+            }
+        }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        guard showsSeparator else { return }
+        let color = NSColor(
+            calibratedRed: 0xEE / 255.0,
+            green: 0xEE / 255.0,
+            blue: 0xF1 / 255.0,
+            alpha: 1
+        )
+        color.setFill()
+        NSRect(x: bounds.width - 1, y: 0, width: 1, height: bounds.height).fill()
+    }
+}
+
+@MainActor
+final class ArchiveColumnTableView: NSTableView {
+    var columnKey = ""
+    var onDoubleClickRow: ((Int) -> Void)?
+    var onRenameRow: ((Int, NSPoint) -> Void)?
+    var onDragEnded: ((NSDragOperation) -> Void)?
+    var onContextMenu: ((Int?) -> NSMenu?)?
+    var lastClickedRow = -1
+
+    private var pendingRenameRow = -1
+    private var pendingRenamePoint = NSPoint.zero
+    private var pendingRenameWorkItem: DispatchWorkItem?
+    private var selectionOrigin: NSPoint?
+    private var initialSelection = IndexSet()
+    private let rubberBandView = ArchiveColumnRubberBandView()
+
+    private func cancelPendingRename() {
+        pendingRenameWorkItem?.cancel()
+        pendingRenameWorkItem = nil
+        pendingRenameRow = -1
+    }
+
+    private func scheduleRenameIfNeeded() {
+        guard pendingRenameRow >= 0, pendingRenameRow < numberOfRows else { return }
+        let row = pendingRenameRow
+        let point = pendingRenamePoint
+        pendingRenameWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.pendingRenameRow == row else { return }
+            self.pendingRenameRow = -1
+            self.pendingRenameWorkItem = nil
+            self.onRenameRow?(row, point)
+        }
+        pendingRenameWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.28, execute: work)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        let clickedRow = row(at: point)
+        lastClickedRow = clickedRow
+
+        if event.clickCount == 2 {
+            cancelPendingRename()
+            if clickedRow >= 0 {
+                onDoubleClickRow?(clickedRow)
+                return
+            }
+        }
+
+        guard clickedRow == -1 else {
+            window?.makeFirstResponder(self)
+            if event.clickCount == 1,
+               selectedRowIndexes.contains(clickedRow),
+               event.modifierFlags.intersection([.command, .shift, .option, .control]).isEmpty,
+               let window = event.window {
+                pendingRenameRow = clickedRow
+                pendingRenamePoint = window.convertPoint(toScreen: event.locationInWindow)
+            } else {
+                cancelPendingRename()
+            }
+            super.mouseDown(with: event)
+            scheduleRenameIfNeeded()
+            return
+        }
+        cancelPendingRename()
+
+        window?.makeFirstResponder(self)
+        selectionOrigin = point
+        let extend = !event.modifierFlags
+            .intersection(.deviceIndependentFlagsMask)
+            .isDisjoint(with: [.command, .shift])
+        initialSelection = extend ? selectedRowIndexes : IndexSet()
+        if !extend {
+            deselectAll(nil)
+        }
+        rubberBandView.frame = NSRect(origin: point, size: .zero)
+        if rubberBandView.superview == nil {
+            addSubview(rubberBandView)
+        }
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let origin = selectionOrigin else {
+            super.mouseDragged(with: event)
+            return
+        }
+        let current = convert(event.locationInWindow, from: nil)
+        let selectionRect = NSRect(
+            x: min(origin.x, current.x),
+            y: min(origin.y, current.y),
+            width: abs(current.x - origin.x),
+            height: abs(current.y - origin.y)
+        )
+        rubberBandView.frame = selectionRect
+
+        let rowRange = rows(in: selectionRect)
+        var selection = initialSelection
+        if rowRange.location != NSNotFound, rowRange.length > 0 {
+            selection.insert(
+                integersIn: rowRange.location..<(rowRange.location + rowRange.length)
+            )
+        }
+        selectRowIndexes(selection, byExtendingSelection: false)
+        autoscroll(with: event)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        selectionOrigin = nil
+        initialSelection = IndexSet()
+        rubberBandView.removeFromSuperview()
+        super.mouseUp(with: event)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        let modifiers = event.modifierFlags
+            .intersection(.deviceIndependentFlagsMask)
+            .subtracting([.numericPad, .function])
+        if modifiers.isEmpty, event.keyCode == 123 || event.keyCode == 124 {
+            NotificationCenter.default.post(
+                name: .oneZipColumnsArrowKey,
+                object: nil,
+                userInfo: ["keyCode": event.keyCode]
+            )
+            return
+        }
+        super.keyDown(with: event)
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let point = convert(event.locationInWindow, from: nil)
+        let clickedRow = row(at: point)
+        return onContextMenu?(clickedRow >= 0 ? clickedRow : nil)
+    }
+
+    override func draggingSession(
+        _ session: NSDraggingSession,
+        endedAt screenPoint: NSPoint,
+        operation: NSDragOperation
+    ) {
+        super.draggingSession(session, endedAt: screenPoint, operation: operation)
+        onDragEnded?(operation)
+    }
+}
+
+private final class ArchiveColumnRubberBandView: NSView {
+    override var isOpaque: Bool { false }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard !bounds.isEmpty else { return }
+        OneZipTheme.nsAccent.withAlphaComponent(0.12).setFill()
+        bounds.fill()
+        OneZipTheme.nsAccent.withAlphaComponent(0.8).setStroke()
+        let path = NSBezierPath(rect: bounds.insetBy(dx: 0.5, dy: 0.5))
+        path.lineWidth = 1
+        path.stroke()
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+}
+
+@MainActor
+final class ArchiveColumnRowView: NSTableRowView {
+    var isSelectedRow = false {
+        didSet { if oldValue != isSelectedRow { needsDisplay = true } }
+    }
+    var isPathRow = false {
+        didSet { if oldValue != isPathRow { needsDisplay = true } }
+    }
+    private var isHovered = false
+    private var hoverTrackingArea: NSTrackingArea?
+
+    private static let pathFill = NSColor(
+        calibratedRed: 0xF1 / 255.0,
+        green: 0xEE / 255.0,
+        blue: 0xFC / 255.0,
+        alpha: 1
+    )
+    private static let inactiveSelectionFill = NSColor(
+        calibratedRed: 0xDC / 255.0,
+        green: 0xD7 / 255.0,
+        blue: 0xEC / 255.0,
+        alpha: 1
+    )
+    private static let hoverFill = NSColor(calibratedWhite: 0, alpha: 0.035)
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverTrackingArea {
+            removeTrackingArea(hoverTrackingArea)
+        }
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverTrackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        if !isHovered {
+            isHovered = true
+            needsDisplay = true
+        }
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        if isHovered {
+            isHovered = false
+            needsDisplay = true
+        }
+    }
+
+    override func drawBackground(in dirtyRect: NSRect) {
+        NSColor.clear.setFill()
+        bounds.fill()
+        let rect = bounds
+        let path = NSBezierPath(roundedRect: rect, xRadius: 8, yRadius: 8)
+        if isSelectedRow {
+            let isKey = window?.isKeyWindow ?? true
+            (isKey ? OneZipTheme.nsAccent : Self.inactiveSelectionFill).setFill()
+            path.fill()
+        } else if isPathRow {
+            Self.pathFill.setFill()
+            path.fill()
+        } else if isHovered {
+            Self.hoverFill.setFill()
+            path.fill()
+        }
+    }
+
+    override func drawSelection(in dirtyRect: NSRect) {
+        // 选中背景由 drawBackground(in:) 自绘。
+    }
+
+    override func drawSeparator(in dirtyRect: NSRect) {
+        // 行之间靠 intercellSpacing 留白，不绘制分隔线。
+    }
+}
+
+@MainActor
+final class ArchiveColumnCellView: NSTableCellView {
+    private let iconView = NSImageView()
+    private let nameLabel = NSTextField(labelWithString: "")
+    private let arrowView = NSImageView()
+    private var thumbnailTask: Task<Void, Never>?
+    private var currentEntryID: String?
+    private var hoverController: ArchiveHoverPreviewController?
+    private var trackingAreaReference: NSTrackingArea?
+    private var entry: ArchiveEntry?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        iconView.imageScaling = .scaleProportionallyUpOrDown
+        iconView.imageAlignment = .alignCenter
+        iconView.wantsLayer = true
+        iconView.layer?.cornerRadius = 4
+        iconView.layer?.masksToBounds = true
+        iconView.translatesAutoresizingMaskIntoConstraints = true
+
+        nameLabel.lineBreakMode = .byTruncatingMiddle
+        nameLabel.usesSingleLineMode = true
+        nameLabel.maximumNumberOfLines = 1
+        nameLabel.font = .systemFont(ofSize: 13)
+        nameLabel.drawsBackground = false
+        nameLabel.isBordered = false
+        nameLabel.isEditable = false
+        nameLabel.isSelectable = false
+        nameLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        nameLabel.translatesAutoresizingMaskIntoConstraints = true
+        textField = nameLabel
+
+        arrowView.image = NSImage(
+            systemSymbolName: "chevron.right",
+            accessibilityDescription: nil
+        )?.withSymbolConfiguration(
+            NSImage.SymbolConfiguration(pointSize: 10, weight: .semibold)
+        )
+        arrowView.imageScaling = .scaleProportionallyDown
+        arrowView.imageAlignment = .alignCenter
+        arrowView.contentTintColor = .secondaryLabelColor
+        arrowView.setAccessibilityElement(false)
+        arrowView.translatesAutoresizingMaskIntoConstraints = true
+
+        addSubview(iconView)
+        addSubview(nameLabel)
+        addSubview(arrowView)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard !isHidden, alphaValue > 0 else { return nil }
+        let local = superview.map { convert(point, from: $0) } ?? point
+        return bounds.contains(local) ? self : nil
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        var responder: NSResponder? = nextResponder
+        while let current = responder {
+            if let table = current as? NSTableView {
+                table.mouseDown(with: event)
+                return
+            }
+            responder = current.nextResponder
+        }
+        super.mouseDown(with: event)
+    }
+
+    deinit {
+        thumbnailTask?.cancel()
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow == nil {
+            thumbnailTask?.cancel()
+            hoverController?.endHover()
+        }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
+    override func layout() {
+        super.layout()
+        let leading: CGFloat = 6
+        let iconSize = NSSize(width: 22, height: 24)
+        iconView.frame = NSRect(
+            x: leading,
+            y: (bounds.height - iconSize.height) / 2,
+            width: iconSize.width,
+            height: iconSize.height
+        )
+        let hasArrow = entry?.isDirectory == true
+        let arrowWidth: CGFloat = hasArrow ? 10 : 0
+        let arrowGap: CGFloat = hasArrow ? 4 : 0
+        let trailing: CGFloat = 4
+        let arrowX = bounds.width - trailing - arrowWidth
+        arrowView.frame = hasArrow
+            ? NSRect(x: arrowX, y: (bounds.height - 16) / 2, width: arrowWidth, height: 16)
+            : .zero
+        let labelX = iconView.frame.maxX + 8
+        let labelWidth = max(0, arrowX - arrowGap - labelX)
+        nameLabel.frame = NSRect(
+            x: labelX,
+            y: (bounds.height - 18) / 2,
+            width: labelWidth,
+            height: 18
+        )
+    }
+
+    func configure(
+        entry: ArchiveEntry,
+        displayName: String,
+        isSelected: Bool,
+        isPathRow: Bool,
+        isKeyWindow: Bool,
+        model: AppModel
+    ) {
+        thumbnailTask?.cancel()
+        hoverController?.endHover()
+        self.entry = entry
+        currentEntryID = entry.id
+        nameLabel.stringValue = displayName
+        nameLabel.toolTip = entry.displayPath
+        setAccessibilityLabel(displayName)
+        toolTip = entry.displayPath
+        arrowView.isHidden = !entry.isDirectory
+
+        iconView.contentTintColor = nil
+        if entry.isDirectory {
+            iconView.image = NSImage(
+                systemSymbolName: "folder.fill",
+                accessibilityDescription: "文件夹"
+            )?.withSymbolConfiguration(
+                NSImage.SymbolConfiguration(pointSize: 18, weight: .regular)
+            )
+            iconView.contentTintColor = NSColor(
+                calibratedRed: 0.27,
+                green: 0.61,
+                blue: 0.98,
+                alpha: 1
+            )
+        } else {
+            iconView.image = FileIconCache.constrainedIcon(
+                for: entry.fileExtension,
+                maxDimension: 22
+            )
+        }
+
+        let highlighted = model.isEditHighlighted(entry.path)
+        wantsLayer = true
+        layer?.cornerRadius = 4
+        layer?.backgroundColor = highlighted
+            ? NSColor.systemGreen.withAlphaComponent(0.16).cgColor
+            : NSColor.clear.cgColor
+        if highlighted {
+            toolTip = entry.displayPath + "（刚刚新增或替换）"
+        }
+
+        hoverController = ArchiveHoverPreviewController(
+            model: model,
+            entry: entry,
+            anchorView: self
+        )
+        applyStyle(
+            isSelected: isSelected,
+            isPathRow: isPathRow,
+            isKeyWindow: isKeyWindow
+        )
+        needsLayout = true
+
+        guard entry.isImage else { return }
+        thumbnailTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let image = await model.imageThumbnail(for: entry)
+            guard !Task.isCancelled, self.currentEntryID == entry.id, let image else {
+                return
+            }
+            iconView.image = image
+            iconView.contentTintColor = nil
+        }
+    }
+
+    func applyStyle(isSelected: Bool, isPathRow: Bool, isKeyWindow: Bool) {
+        if isSelected {
+            nameLabel.textColor = isKeyWindow
+                ? .white
+                : NSColor(calibratedWhite: 0.12, alpha: 1)
+            arrowView.contentTintColor = isKeyWindow
+                ? .white
+                : NSColor(calibratedWhite: 0.35, alpha: 1)
+        } else if isPathRow {
+            nameLabel.textColor = NSColor(calibratedWhite: 0.12, alpha: 1)
+            arrowView.contentTintColor = NSColor(calibratedWhite: 0.38, alpha: 1)
+        } else {
+            nameLabel.textColor = .labelColor
+            arrowView.contentTintColor = .secondaryLabelColor
+        }
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let trackingAreaReference {
+            removeTrackingArea(trackingAreaReference)
+        }
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingAreaReference = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        hoverController?.beginHover()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        hoverController?.endHover()
+    }
+}

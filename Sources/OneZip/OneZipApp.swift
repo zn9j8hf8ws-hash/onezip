@@ -779,6 +779,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     }
                     return true
                 }
+                let normalizedKeyModifiers = modifiers.subtracting([.numericPad, .function])
+                if model.viewMode == .columns,
+                   !HoverPreviewSession.shared.isActive,
+                   normalizedKeyModifiers.isEmpty || normalizedKeyModifiers == .shift {
+                    if keyCode == 125 || keyCode == 126 {
+                        model.keyboardMoveSelection(
+                            delta: keyCode == 125 ? 1 : -1,
+                            extend: normalizedKeyModifiers == .shift
+                        )
+                        return true
+                    }
+                    if normalizedKeyModifiers.isEmpty, keyCode == 123 || keyCode == 124 {
+                        NotificationCenter.default.post(
+                            name: .oneZipColumnsArrowKey,
+                            object: nil,
+                            userInfo: ["keyCode": keyCode]
+                        )
+                        return true
+                    }
+                }
                 if modifiers.isEmpty, keyCode == 125 || keyCode == 126 {
                     model.keyboardMoveSelection(delta: keyCode == 125 ? 1 : -1, extend: false)
                     return true
