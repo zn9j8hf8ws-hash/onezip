@@ -1215,3 +1215,16 @@
 "）”修改" = "” edited";
 "，匹配 %lld 条" = ", %lld matching";
 "，已选 %lld 条" = ", %lld selected";
+
+"%lld 个项目 · %lld 个文件夹 · %lld 个文件" = "%lld items · %lld folders · %lld files";
+
+"全部收起" = "Collapse All";
+
+"请等压缩包内容加载完成后再拖动文件。" = "Wait until the archive finishes loading before dragging files.";
+"无法准备拖拽文件" = "Unable to Prepare Files for Dragging";
+"解压后没有找到要拖动的项目。" = "The item to drag was not found after extraction.";
+"请重新输入压缩包密码后再拖动文件。" = "Re-enter the archive password, then drag the file again.";
+"目标应用或位置没有接受这些文件，文件没有发送成功。" = "The destination app or location did not accept these files. Nothing was sent.";
+
+"ZIP 加密密码仅支持英文字符、数字和符号，且长度需少于 100 个字符；使用中文密码请改用 7z 格式。" = "ZIP encryption passwords only support ASCII letters, digits, and symbols and must be fewer than 100 characters; use the 7z format for Chinese passwords.";
+"ZIP 加密密码无效：仅支持英文字符、数字和符号，且长度需少于 100 个字符。" = "Invalid ZIP encryption password: only ASCII letters, digits, and symbols are supported, and it must be fewer than 100 characters.";

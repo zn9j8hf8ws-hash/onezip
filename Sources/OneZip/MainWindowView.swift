@@ -147,6 +147,9 @@ struct MainWindowView: View {
             HStack(spacing: 0) {
                 VStack(spacing: 0) {
                     BrowserChromeHeader(model: model)
+                    if !model.isLoading {
+                        BrowserContentHeader(model: model)
+                    }
                     browserContent
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
@@ -566,6 +569,105 @@ struct MainWindowView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+    }
+}
+
+private struct BrowserContentHeader: View {
+    @ObservedObject var model: AppModel
+
+    var body: some View {
+        let summary: ArchiveItemSummary = model.viewMode == .columns
+            ? model.columnViewSummary
+            : model.currentDirectorySummary
+        let canExpand = model.hasExpandableListFolders
+        let allExpanded = model.areAllListFoldersExpanded
+        HStack(spacing: 10) {
+            Text(summary.localizedText)
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(OneZipTheme.textPrimary)
+                .lineLimit(1)
+
+            Spacer(minLength: 12)
+
+            if model.viewMode == .list {
+                Button {
+                    model.toggleAllListFolders()
+                } label: {
+                    headerButtonLabel(allExpanded ? "全部收起" : "全部展开")
+                }
+                .buttonStyle(.plain)
+                .disabled(!canExpand)
+                .opacity(canExpand ? 1 : 0.45)
+                .help(allExpanded ? "全部收起" : "全部展开")
+                .accessibilityLabel(Text(allExpanded ? "全部收起" : "全部展开"))
+            }
+
+            if model.viewMode != .columns {
+                BrowserSortMenuButton(model: model)
+            }
+        }
+        .padding(.horizontal, 18)
+        .frame(height: 42)
+    }
+
+    private func headerButtonLabel(_ title: String) -> some View {
+        Text(title)
+            .font(.system(size: 13, weight: .medium))
+            .foregroundStyle(OneZipTheme.textPrimary)
+            .padding(.horizontal, 12)
+            .frame(height: 30)
+            .background(
+                OneZipTheme.secondaryButtonBackground,
+                in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .stroke(OneZipTheme.controlBorder, lineWidth: 1)
+            }
+            .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+    }
+}
+
+private struct BrowserSortMenuButton: View {
+    @ObservedObject var model: AppModel
+
+    var body: some View {
+        Menu {
+            ForEach(ArchiveSortField.allCases) { field in
+                Button {
+                    model.setSort(field: field)
+                } label: {
+                    Text(
+                        "\(field.title)\(model.sortField == field ? (model.sortAscending ? " ↑" : " ↓") : "")"
+                    )
+                }
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Text("\(model.sortField.title) \(model.sortAscending ? "↑" : "↓")")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(OneZipTheme.textPrimary)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(OneZipTheme.textSecondary)
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 30)
+            .background(
+                OneZipTheme.secondaryButtonBackground,
+                in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .stroke(OneZipTheme.controlBorder, lineWidth: 1)
+            }
+            .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("排序")
+        .accessibilityLabel(Text("排序"))
     }
 }
 

@@ -52,6 +52,10 @@ struct ArchiveColumnsView: NSViewRepresentable {
         private var arrowObserver: NSObjectProtocol?
         private var ignoreSelectionChanges = false
         private var lastScrollToken = UUID()
+        private weak var dropTargetColumn: ArchiveColumnView?
+        private var dropTargetRow: Int?
+        private weak var activeDragTableView: NSTableView?
+        private var activeDragRowIndexes: IndexSet?
 
         private struct ColumnSpec {
             let key: String
@@ -245,6 +249,9 @@ struct ArchiveColumnsView: NSViewRepresentable {
                     }
                     table.onDragEnded = { [weak self] operation in
                         self?.dragEnded(operation)
+                    }
+                    table.onDragExit = { [weak self] in
+                        self?.clearDropPreview()
                     }
                     table.onContextMenu = { [weak self, weak column] row in
                         guard let self, let column else { return nil }
@@ -476,20 +483,15 @@ struct ArchiveColumnsView: NSViewRepresentable {
             }
 
             if !column.isLast {
-                guard let target = clickedEntry ?? selectedEntries.first,
-                      let row = column.entries.firstIndex(where: { $0.id == target.id })
-                else { return }
-                ignoreSelectionChanges = true
-                table.selectRowIndexes(
-                    IndexSet(integer: row),
-                    byExtendingSelection: false
+                model.selection = selectedPaths
+                model.noteSelectionInteraction(
+                    anchor: clickedEntry?.id ?? selectedEntries.last?.id
                 )
-                ignoreSelectionChanges = false
-                model.selection = [target.id]
-                model.noteSelectionInteraction(anchor: target.id)
-                model.currentPath = target.isDirectory
-                    ? target.path
-                    : column.columnPath
+                if selectedEntries.count == 1,
+                   let clicked = clickedEntry,
+                   clicked.isDirectory {
+                    model.currentPath = clicked.path
+                }
                 return
             }
 
@@ -534,6 +536,9 @@ struct ArchiveColumnsView: NSViewRepresentable {
         }
 
         private func dragEnded(_ operation: NSDragOperation) {
+            activeDragTableView = nil
+            activeDragRowIndexes = nil
+            clearDropPreview()
             guard let model else { return }
             if operation.contains(.delete) {
                 model.deleteSelectedEntries()
@@ -547,7 +552,10 @@ struct ArchiveColumnsView: NSViewRepresentable {
             guard let model else { return nil }
             guard let row, column.entries.indices.contains(row) else {
                 model.selection = []
-                return contextMenuController?.menu(for: nil)
+                return contextMenuController?.menu(
+                    for: nil,
+                    columnPath: column.isSearch ? nil : column.columnPath
+                )
             }
             let entry = column.entries[row]
             if !model.selection.contains(entry.id) {
@@ -597,10 +605,11 @@ struct ArchiveColumnsView: NSViewRepresentable {
                   let column = columnOwner(for: tableView),
                   column.entries.indices.contains(row)
             else { return nil }
-            return promiseStore.provider(
+            return archiveDragWriter(
                 for: column.entries[row],
                 archive: archive,
-                model: model
+                model: model,
+                promiseStore: promiseStore
             )
         }
 
@@ -663,6 +672,7 @@ struct ArchiveColumnsView: NSViewRepresentable {
                 && entry.isDirectory
                 && !isSelected
                 && Self.isPathRow(path: entry.path, currentPath: model.currentPath)
+            rowView.isDropTargetRow = column.dropTargetRow == row
             rowView.needsDisplay = true
         }
 
@@ -670,6 +680,23 @@ struct ArchiveColumnsView: NSViewRepresentable {
             guard !ignoreSelectionChanges,
                   let table = notification.object as? ArchiveColumnTableView
             else { return }
+            if table === activeDragTableView,
+               let dragRows = activeDragRowIndexes,
+               table.selectedRowIndexes != dragRows,
+               model?.activeInternalDrag != nil {
+                ignoreSelectionChanges = true
+                table.selectRowIndexes(dragRows, byExtendingSelection: false)
+                ignoreSelectionChanges = false
+                if let model, let column = columnOwner(for: table) {
+                    let paths = dragRows.compactMap { row in
+                        column.entries.indices.contains(row) ? column.entries[row].path : nil
+                    }
+                    if !paths.isEmpty {
+                        model.selection = Set(paths)
+                    }
+                }
+                return
+            }
             applySelection(from: table)
         }
 
@@ -684,16 +711,40 @@ struct ArchiveColumnsView: NSViewRepresentable {
                   let column = columnOwner(for: tableView),
                   !column.isSearch,
                   model.canEditCurrentArchive,
-                  let payload = model.activeInternalDrag,
-                  payload.archivePath == archive.url.standardizedFileURL.path
-            else { return [] }
+                  let payload = ArchiveDragPasteboard.payload(
+                      from: info.draggingPasteboard
+                  ) ?? model.activeInternalDrag
+            else {
+                clearDropPreview()
+                return []
+            }
+            let sameArchive = payload.archivePath == archive.url.standardizedFileURL.path
+            if !sameArchive,
+               ArchiveDragPasteboard.fileURLs(
+                   from: info.draggingPasteboard
+               ).isEmpty {
+                clearDropPreview()
+                return []
+            }
 
+            let targetRow: Int?
             if column.entries.indices.contains(row), column.entries[row].isDirectory {
                 tableView.setDropRow(row, dropOperation: .on)
+                targetRow = row
             } else {
                 tableView.setDropRow(-1, dropOperation: .on)
+                targetRow = nil
             }
-            return NSEvent.modifierFlags.contains(.option) ? .copy : .move
+            let isCopy = sameArchive
+                ? NSEvent.modifierFlags.contains(.option)
+                : true
+            updateDropPreview(
+                column: column,
+                row: targetRow,
+                isCopy: isCopy,
+                windowPoint: info.draggingLocation
+            )
+            return isCopy ? .copy : .move
         }
 
         func tableView(
@@ -702,6 +753,7 @@ struct ArchiveColumnsView: NSViewRepresentable {
             willBeginAt screenPoint: NSPoint,
             forRowIndexes rowIndexes: IndexSet
         ) {
+            (tableView as? ArchiveColumnTableView)?.noteDragSessionBegan()
             guard let model,
                   let archive = model.archive,
                   let column = columnOwner(for: tableView)
@@ -716,7 +768,26 @@ struct ArchiveColumnsView: NSViewRepresentable {
                 model.noteSelectionInteraction(anchor: paths.first)
             }
             model.beginInternalDrag(archive: archive, paths: paths)
-            ArchiveDragPasteboard.mark(session.draggingPasteboard)
+            activeDragTableView = tableView
+            activeDragRowIndexes = rowIndexes
+            tableView.selectRowIndexes(rowIndexes, byExtendingSelection: false)
+            ArchiveDragPasteboard.mark(
+                session.draggingPasteboard,
+                payload: model.activeInternalDrag
+            )
+            if let firstRow = rowIndexes.first, column.entries.indices.contains(firstRow) {
+                let firstEntry = column.entries[firstRow]
+                let cell = tableView.view(atColumn: 0, row: firstRow, makeIfNecessary: false)
+                    as? ArchiveColumnCellView
+                let icon = cell?.dragIconImage()
+                    ?? FileIconCache.constrainedIcon(for: firstEntry.fileExtension, maxDimension: 22)
+                let card = ArchiveColumnDragCard.image(
+                    icon: icon,
+                    name: firstEntry.displayName,
+                    count: rows.count
+                )
+                applyDragImage(card, to: session, in: tableView)
+            }
         }
 
         func tableView(
@@ -729,9 +800,9 @@ struct ArchiveColumnsView: NSViewRepresentable {
                   let archive = model.archive,
                   let column = columnOwner(for: tableView),
                   !column.isSearch,
-                  archive.url.standardizedFileURL.path
-                    == model.archive?.url.standardizedFileURL.path,
-                  let payload = model.activeInternalDrag
+                  let payload = ArchiveDragPasteboard.payload(
+                      from: info.draggingPasteboard
+                  ) ?? model.activeInternalDrag
             else { return false }
 
             let destinationPath: String
@@ -742,13 +813,126 @@ struct ArchiveColumnsView: NSViewRepresentable {
             } else {
                 destinationPath = column.columnPath
             }
+            let destinationVisible = destinationPath.isEmpty
+                || model.currentPath == destinationPath
+                || model.currentPath.hasPrefix(destinationPath + "/")
+            activeDragTableView = nil
+            activeDragRowIndexes = nil
+            clearDropPreview()
+            if payload.archivePath != archive.url.standardizedFileURL.path {
+                let urls = ArchiveDragPasteboard.fileURLs(
+                    from: info.draggingPasteboard
+                )
+                guard !urls.isEmpty else { return false }
+                OneZipDiagnostics.log(
+                    "drag",
+                    "columns cross-archive acceptDrop count=\(urls.count)"
+                )
+                model.handleExternalDrop(urls, to: destinationPath)
+                return true
+            }
             model.transferArchiveEntries(
                 payload.entryPaths,
                 to: destinationPath,
                 copy: NSEvent.modifierFlags.contains(.option),
-                archive: archive
+                archive: archive,
+                selectTransferredEntries: destinationVisible
             )
             return true
+        }
+
+        // MARK: - Drop feedback
+
+        private func dropDestinationName(column: ArchiveColumnView, row: Int?) -> String {
+            if let row, column.entries.indices.contains(row) {
+                return column.entries[row].displayName
+            }
+            let path = column.columnPath
+            guard let last = path.split(separator: "/").last else { return "根目录" }
+            return ArchiveNameSanitizer.display(String(last))
+        }
+
+        private func updateDropPreview(
+            column: ArchiveColumnView?,
+            row: Int?,
+            isCopy: Bool,
+            windowPoint: NSPoint
+        ) {
+            if dropTargetColumn !== column {
+                dropTargetColumn?.setDropTarget(row: nil, columnHighlight: false)
+                dropTargetColumn = column
+            }
+            if let column {
+                column.setDropTarget(row: row, columnHighlight: row == nil)
+            }
+            dropTargetRow = row
+            guard let column else {
+                container?.hideDropHint()
+                container?.stopDragAutoScroll()
+                return
+            }
+            let folderName = dropDestinationName(column: column, row: row)
+            let text = L(isCopy ? "复制到「\(folderName)」" : "移入「\(folderName)」")
+            container?.showDropHint(text: text, atWindowPoint: windowPoint)
+            container?.updateDragAutoScroll(windowPoint: windowPoint)
+        }
+
+        private func clearDropPreview() {
+            dropTargetColumn?.setDropTarget(row: nil, columnHighlight: false)
+            dropTargetColumn = nil
+            dropTargetRow = nil
+            container?.hideDropHint()
+            container?.stopDragAutoScroll()
+        }
+
+        func refreshDropPreviewAfterAutoScroll(windowPoint: NSPoint) {
+            guard let container,
+                  let model,
+                  let archive = model.archive,
+                  model.canEditCurrentArchive,
+                  let payload = model.activeInternalDrag,
+                  payload.archivePath == archive.url.standardizedFileURL.path,
+                  let (column, row) = container.dropTarget(atWindowPoint: windowPoint),
+                  !column.isSearch
+            else { return }
+            let folderRow: Int? = column.entries.indices.contains(row)
+                && column.entries[row].isDirectory ? row : nil
+            updateDropPreview(
+                column: column,
+                row: folderRow,
+                isCopy: NSEvent.modifierFlags.contains(.option),
+                windowPoint: windowPoint
+            )
+        }
+
+        private func applyDragImage(
+            _ image: NSImage,
+            to session: NSDraggingSession,
+            in tableView: NSTableView
+        ) {
+            let clear = NSImage(size: NSSize(width: 1, height: 1))
+            session.enumerateDraggingItems(
+                options: [],
+                for: tableView,
+                classes: [NSPasteboardItem.self, NSURL.self],
+                searchOptions: [:]
+            ) { item, index, _ in
+                if index == 0 {
+                    let current = item.draggingFrame
+                    let frame = NSRect(
+                        x: current.midX - image.size.width / 2,
+                        y: current.midY - image.size.height / 2,
+                        width: image.size.width,
+                        height: image.size.height
+                    )
+                    item.setDraggingFrame(frame, contents: image)
+                } else {
+                    item.setDraggingFrame(
+                        NSRect(x: 0, y: 0, width: 1, height: 1),
+                        contents: clear
+                    )
+                }
+            }
         }
     }
 }
@@ -758,6 +942,10 @@ final class ArchiveColumnsContainerView: NSView {
     weak var coordinator: ArchiveColumnsView.Coordinator?
     let scrollView = NSScrollView()
     let documentView = ArchiveColumnsDocumentView()
+
+    private let dropHintView = ArchiveDropHintView()
+    private var dragAutoScrollTimer: Timer?
+    private var dragAutoScrollWindowPoint: NSPoint?
 
     private var clipObserver: NSObjectProtocol?
     private var windowObservers: [NSObjectProtocol] = []
@@ -779,6 +967,9 @@ final class ArchiveColumnsContainerView: NSView {
         scrollView.contentView.drawsBackground = false
         scrollView.documentView = documentView
         addSubview(scrollView)
+
+        dropHintView.isHidden = true
+        addSubview(dropHintView)
 
         let clip = scrollView.contentView
         clip.postsBoundsChangedNotifications = true
@@ -817,6 +1008,100 @@ final class ArchiveColumnsContainerView: NSView {
         super.viewDidMoveToWindow()
         installWindowObservers()
         coordinator?.windowFocusChanged()
+    }
+
+    // MARK: - Drop feedback
+
+    func showDropHint(text: String, atWindowPoint windowPoint: NSPoint) {
+        let size = ArchiveDropHintView.size(for: text)
+        let local = convert(windowPoint, from: nil)
+        var x = local.x + 14
+        var y = local.y + 16
+        if x + size.width > bounds.maxX - 6 {
+            x = local.x - 14 - size.width
+        }
+        if y + size.height > bounds.maxY - 6 {
+            y = local.y - 16 - size.height
+        }
+        x = min(max(6, x), max(6, bounds.width - size.width - 6))
+        y = min(max(6, y), max(6, bounds.height - size.height - 6))
+        dropHintView.update(text: text, frame: NSRect(origin: NSPoint(x: x, y: y), size: size))
+        dropHintView.isHidden = false
+    }
+
+    func hideDropHint() {
+        dropHintView.isHidden = true
+    }
+
+    func dropTarget(atWindowPoint windowPoint: NSPoint) -> (ArchiveColumnView, Int)? {
+        let local = convert(windowPoint, from: nil)
+        guard bounds.contains(local) else { return nil }
+        for case let column as ArchiveColumnView in documentView.subviews.reversed() {
+            guard !column.isHidden else { continue }
+            let frameInContainer = column.convert(column.bounds, to: self)
+            guard frameInContainer.contains(local) else { continue }
+            let tablePoint = column.tableView.convert(windowPoint, from: nil)
+            return (column, column.tableView.row(at: tablePoint))
+        }
+        return nil
+    }
+
+    func updateDragAutoScroll(windowPoint: NSPoint) {
+        dragAutoScrollWindowPoint = windowPoint
+        guard dragAutoScrollDelta(forWindowPoint: windowPoint) != 0 else {
+            stopDragAutoScroll()
+            return
+        }
+        guard dragAutoScrollTimer == nil else { return }
+        let timer = Timer(timeInterval: 0.035, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.dragAutoScrollStep()
+            }
+        }
+        dragAutoScrollTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    func stopDragAutoScroll() {
+        dragAutoScrollTimer?.invalidate()
+        dragAutoScrollTimer = nil
+        dragAutoScrollWindowPoint = nil
+    }
+
+    private func dragAutoScrollDelta(forWindowPoint windowPoint: NSPoint) -> CGFloat {
+        let local = convert(windowPoint, from: nil)
+        guard bounds.contains(local) else { return 0 }
+        let threshold: CGFloat = 32
+        if local.x < threshold {
+            return -max(3, min(16, (threshold - local.x) * 0.5))
+        }
+        if local.x > bounds.width - threshold {
+            return max(3, min(16, (local.x - (bounds.width - threshold)) * 0.5))
+        }
+        return 0
+    }
+
+    private func dragAutoScrollStep() {
+        guard let windowPoint = dragAutoScrollWindowPoint else {
+            stopDragAutoScroll()
+            return
+        }
+        let delta = dragAutoScrollDelta(forWindowPoint: windowPoint)
+        guard delta != 0 else {
+            stopDragAutoScroll()
+            return
+        }
+        let clip = scrollView.contentView
+        let visible = clip.bounds
+        let maxX = max(0, documentView.frame.width - visible.width)
+        let targetX = min(max(visible.origin.x + delta, 0), maxX)
+        guard abs(targetX - visible.origin.x) > 0.2 else {
+            stopDragAutoScroll()
+            return
+        }
+        clip.scroll(to: NSPoint(x: targetX, y: visible.origin.y))
+        scrollView.reflectScrolledClipView(clip)
+        coordinator?.refreshDropPreviewAfterAutoScroll(windowPoint: windowPoint)
     }
 
     private func installWindowObservers() {
@@ -876,7 +1161,9 @@ final class ArchiveColumnView: NSView {
     var placeholderText: String?
     var hasPlaceholder = false
     var onScroll: (() -> Void)?
+    private(set) var dropTargetRow: Int?
 
+    private let dropOverlay = ArchiveColumnDropOverlayView()
     private var scrollObserver: NSObjectProtocol?
     private let padding: CGFloat = 8
     private let rowHeight: CGFloat = 34
@@ -910,6 +1197,7 @@ final class ArchiveColumnView: NSView {
         tableView.allowsColumnSelection = false
         tableView.columnAutoresizingStyle = .noColumnAutoresizing
         tableView.gridStyleMask = []
+        tableView.draggingDestinationFeedbackStyle = .none
         tableView.usesAlternatingRowBackgroundColors = false
         tableView.style = .plain
         tableView.focusRingType = .none
@@ -932,6 +1220,9 @@ final class ArchiveColumnView: NSView {
         placeholderLabel.isSelectable = false
         placeholderLabel.isHidden = true
         addSubview(placeholderLabel)
+
+        dropOverlay.isHidden = true
+        addSubview(dropOverlay)
 
         let clip = scrollView.contentView
         clip.postsBoundsChangedNotifications = true
@@ -998,6 +1289,9 @@ final class ArchiveColumnView: NSView {
             width: labelSize.width,
             height: labelSize.height
         )
+        if dropOverlay.frame != bounds {
+            dropOverlay.frame = bounds
+        }
 
         if scrollView.contentView.bounds.origin.y > max(0, contentHeight - height) {
             let columnClip = scrollView.contentView
@@ -1005,6 +1299,28 @@ final class ArchiveColumnView: NSView {
                 to: NSPoint(x: 0, y: max(0, contentHeight - height))
             )
             scrollView.reflectScrolledClipView(columnClip)
+        }
+    }
+
+    func setDropTarget(row: Int?, columnHighlight: Bool) {
+        if dropOverlay.isHidden == columnHighlight {
+            dropOverlay.isHidden = !columnHighlight
+            if columnHighlight {
+                dropOverlay.needsDisplay = true
+            }
+        }
+        guard dropTargetRow != row else { return }
+        let previous = dropTargetRow
+        dropTargetRow = row
+        if let previous,
+           let rowView = tableView.rowView(atRow: previous, makeIfNecessary: false)
+            as? ArchiveColumnRowView {
+            rowView.isDropTargetRow = false
+        }
+        if let row,
+           let rowView = tableView.rowView(atRow: row, makeIfNecessary: false)
+            as? ArchiveColumnRowView {
+            rowView.isDropTargetRow = true
         }
     }
 
@@ -1062,8 +1378,10 @@ final class ArchiveColumnTableView: NSTableView {
     var onDoubleClickRow: ((Int) -> Void)?
     var onRenameRow: ((Int, NSPoint) -> Void)?
     var onDragEnded: ((NSDragOperation) -> Void)?
+    var onDragExit: (() -> Void)?
     var onContextMenu: ((Int?) -> NSMenu?)?
     var lastClickedRow = -1
+    private(set) var isDragSessionActive = false
 
     private var pendingRenameRow = -1
     private var pendingRenamePoint = NSPoint.zero
@@ -1078,13 +1396,26 @@ final class ArchiveColumnTableView: NSTableView {
         pendingRenameRow = -1
     }
 
+    func noteDragSessionBegan() {
+        isDragSessionActive = true
+        pendingRenameRow = -1
+        pendingRenameWorkItem?.cancel()
+        pendingRenameWorkItem = nil
+    }
+
     private func scheduleRenameIfNeeded() {
+        guard !isDragSessionActive else {
+            pendingRenameRow = -1
+            pendingRenameWorkItem?.cancel()
+            pendingRenameWorkItem = nil
+            return
+        }
         guard pendingRenameRow >= 0, pendingRenameRow < numberOfRows else { return }
         let row = pendingRenameRow
         let point = pendingRenamePoint
         pendingRenameWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            guard let self, self.pendingRenameRow == row else { return }
+            guard let self, !self.isDragSessionActive, self.pendingRenameRow == row else { return }
             self.pendingRenameRow = -1
             self.pendingRenameWorkItem = nil
             self.onRenameRow?(row, point)
@@ -1196,8 +1527,14 @@ final class ArchiveColumnTableView: NSTableView {
         endedAt screenPoint: NSPoint,
         operation: NSDragOperation
     ) {
+        isDragSessionActive = false
         super.draggingSession(session, endedAt: screenPoint, operation: operation)
         onDragEnded?(operation)
+    }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        super.draggingExited(sender)
+        onDragExit?()
     }
 }
 
@@ -1227,6 +1564,9 @@ final class ArchiveColumnRowView: NSTableRowView {
     var isPathRow = false {
         didSet { if oldValue != isPathRow { needsDisplay = true } }
     }
+    var isDropTargetRow = false {
+        didSet { if oldValue != isDropTargetRow { needsDisplay = true } }
+    }
     private var isHovered = false
     private var hoverTrackingArea: NSTrackingArea?
 
@@ -1243,6 +1583,12 @@ final class ArchiveColumnRowView: NSTableRowView {
         alpha: 1
     )
     private static let hoverFill = NSColor(calibratedWhite: 0, alpha: 0.035)
+    private static let dropFill = NSColor(
+        calibratedRed: 0xF0 / 255.0,
+        green: 0xEA / 255.0,
+        blue: 0xFE / 255.0,
+        alpha: 1
+    )
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -1278,7 +1624,10 @@ final class ArchiveColumnRowView: NSTableRowView {
         bounds.fill()
         let rect = bounds
         let path = NSBezierPath(roundedRect: rect, xRadius: 8, yRadius: 8)
-        if isSelectedRow {
+        if isDropTargetRow && !isSelectedRow && !isPathRow {
+            Self.dropFill.setFill()
+            path.fill()
+        } else if isSelectedRow {
             let isKey = window?.isKeyWindow ?? true
             (isKey ? OneZipTheme.nsAccent : Self.inactiveSelectionFill).setFill()
             path.fill()
@@ -1288,6 +1637,16 @@ final class ArchiveColumnRowView: NSTableRowView {
         } else if isHovered {
             Self.hoverFill.setFill()
             path.fill()
+        }
+        if isDropTargetRow {
+            let border = NSBezierPath(
+                roundedRect: bounds.insetBy(dx: 1, dy: 1),
+                xRadius: 8,
+                yRadius: 8
+            )
+            border.lineWidth = 2
+            (isSelectedRow ? NSColor.white : OneZipTheme.nsAccent).setStroke()
+            border.stroke()
         }
     }
 
@@ -1484,6 +1843,10 @@ final class ArchiveColumnCellView: NSTableCellView {
         }
     }
 
+    func dragIconImage() -> NSImage? {
+        iconView.image
+    }
+
     func applyStyle(isSelected: Bool, isPathRow: Bool, isKeyWindow: Bool) {
         if isSelected {
             nameLabel.textColor = isKeyWindow
@@ -1522,5 +1885,195 @@ final class ArchiveColumnCellView: NSTableCellView {
 
     override func mouseExited(with event: NSEvent) {
         hoverController?.endHover()
+    }
+}
+// MARK: - Drag feedback views
+
+@MainActor
+final class ArchiveColumnDropOverlayView: NSView {
+    override var isOpaque: Bool { false }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let rect = bounds.insetBy(dx: 2, dy: 2)
+        guard rect.width > 0, rect.height > 0 else { return }
+        let path = NSBezierPath(roundedRect: rect, xRadius: 10, yRadius: 10)
+        OneZipTheme.nsAccent.withAlphaComponent(0.055).setFill()
+        path.fill()
+        OneZipTheme.nsAccent.withAlphaComponent(0.85).setStroke()
+        path.lineWidth = 2
+        path.stroke()
+    }
+}
+
+@MainActor
+final class ArchiveDropHintView: NSView {
+    private var text = ""
+
+    override var isFlipped: Bool { true }
+    override var isOpaque: Bool { false }
+
+    private static let font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+
+    static func size(for text: String) -> NSSize {
+        let width = ceil((text as NSString).size(withAttributes: [.font: font]).width)
+        return NSSize(width: width + 20, height: 26)
+    }
+
+    func update(text: String, frame: NSRect) {
+        self.text = text
+        self.frame = frame
+        needsDisplay = true
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard !text.isEmpty else { return }
+        let path = NSBezierPath(roundedRect: bounds, xRadius: bounds.height / 2, yRadius: bounds.height / 2)
+        OneZipTheme.nsAccent.withAlphaComponent(0.95).setFill()
+        path.fill()
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: Self.font,
+            .foregroundColor: NSColor.white
+        ]
+        let string = text as NSString
+        let size = string.size(withAttributes: attributes)
+        string.draw(
+            at: NSPoint(
+                x: (bounds.width - size.width) / 2,
+                y: (bounds.height - size.height) / 2
+            ),
+            withAttributes: attributes
+        )
+    }
+}
+
+@MainActor
+enum ArchiveColumnDragCard {
+    static func image(icon: NSImage?, name: String, count: Int) -> NSImage {
+        let nameFont = NSFont.systemFont(ofSize: 13, weight: .medium)
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineBreakMode = .byTruncatingMiddle
+        paragraph.alignment = .left
+        let nameAttributes: [NSAttributedString.Key: Any] = [
+            .font: nameFont,
+            .foregroundColor: NSColor(calibratedWhite: 0.12, alpha: 1),
+            .paragraphStyle: paragraph
+        ]
+        let measuredName = ceil((name as NSString).size(withAttributes: [.font: nameFont]).width)
+        let nameWidth = min(max(measuredName, 48), 190)
+
+        let badgeFont = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        let badgeText = count > 1 ? LF("%lld 项", count) : ""
+        let badgeAttributes: [NSAttributedString.Key: Any] = [
+            .font: badgeFont,
+            .foregroundColor: NSColor.white
+        ]
+        let badgeTextSize = badgeText.isEmpty
+            ? .zero
+            : (badgeText as NSString).size(withAttributes: [.font: badgeFont])
+        let badgeWidth = badgeText.isEmpty ? 0 : ceil(badgeTextSize.width) + 14
+
+        let cardHeight: CGFloat = 38
+        let cardWidth = 9 + 22 + 8 + nameWidth + (badgeWidth > 0 ? 8 + badgeWidth : 0) + 10
+        let stackOffset: CGFloat = count > 1 ? 4 : 0
+        let size = NSSize(width: cardWidth + stackOffset, height: cardHeight + stackOffset)
+
+        return NSImage(size: size, flipped: false) { _ in
+            let frontRect = NSRect(
+                x: 0,
+                y: stackOffset,
+                width: cardWidth,
+                height: cardHeight
+            )
+            if count > 1 {
+                let backRect = NSRect(x: 4, y: 0, width: cardWidth, height: cardHeight)
+                let backPath = NSBezierPath(roundedRect: backRect, xRadius: 9, yRadius: 9)
+                NSColor(
+                    calibratedRed: 0xEF / 255.0,
+                    green: 0xEB / 255.0,
+                    blue: 0xFA / 255.0,
+                    alpha: 0.96
+                ).setFill()
+                backPath.fill()
+                NSColor(
+                    calibratedRed: 0xD8 / 255.0,
+                    green: 0xD0 / 255.0,
+                    blue: 0xF0 / 255.0,
+                    alpha: 1
+                ).setStroke()
+                backPath.lineWidth = 1
+                backPath.stroke()
+            }
+
+            let cardPath = NSBezierPath(roundedRect: frontRect, xRadius: 9, yRadius: 9)
+            let shadow = NSShadow()
+            shadow.shadowColor = NSColor.black.withAlphaComponent(0.18)
+            shadow.shadowBlurRadius = 8
+            shadow.shadowOffset = NSSize(width: 0, height: -2)
+            NSGraphicsContext.saveGraphicsState()
+            shadow.set()
+            NSColor(calibratedWhite: 1.0, alpha: 0.97).setFill()
+            cardPath.fill()
+            NSGraphicsContext.restoreGraphicsState()
+            NSColor(
+                calibratedRed: 0xDD / 255.0,
+                green: 0xD8 / 255.0,
+                blue: 0xEE / 255.0,
+                alpha: 1
+            ).setStroke()
+            cardPath.lineWidth = 1
+            cardPath.stroke()
+
+            if let icon {
+                let iconRect = NSRect(
+                    x: frontRect.minX + 9,
+                    y: frontRect.minY + (cardHeight - 24) / 2,
+                    width: 22,
+                    height: 24
+                )
+                icon.draw(
+                    in: iconRect,
+                    from: .zero,
+                    operation: .sourceOver,
+                    fraction: 1,
+                    respectFlipped: true,
+                    hints: nil
+                )
+            }
+
+            let textRect = NSRect(
+                x: frontRect.minX + 39,
+                y: frontRect.minY + (cardHeight - 18) / 2,
+                width: nameWidth,
+                height: 18
+            )
+            (name as NSString).draw(in: textRect, withAttributes: nameAttributes)
+
+            if badgeWidth > 0 {
+                let badgeRect = NSRect(
+                    x: frontRect.maxX - 10 - badgeWidth,
+                    y: frontRect.minY + (cardHeight - 18) / 2,
+                    width: badgeWidth,
+                    height: 18
+                )
+                OneZipTheme.nsAccent.setFill()
+                NSBezierPath(roundedRect: badgeRect, xRadius: 9, yRadius: 9).fill()
+                (badgeText as NSString).draw(
+                    at: NSPoint(
+                        x: badgeRect.minX + 7,
+                        y: badgeRect.minY + (18 - badgeTextSize.height) / 2
+                    ),
+                    withAttributes: badgeAttributes
+                )
+            }
+            return true
+        }
     }
 }

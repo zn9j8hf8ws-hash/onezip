@@ -961,7 +961,7 @@ struct MiniBrowserRepresentable: NSViewRepresentable {
     }
 
     func makeNSView(context: Context) -> NSScrollView {
-        let scroll = NSScrollView()
+        let scroll = MiniBrowserScrollView()
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
@@ -1002,6 +1002,10 @@ struct MiniBrowserRepresentable: NSViewRepresentable {
     }
 }
 
+private final class MiniBrowserScrollView: NSScrollView {
+    override var mouseDownCanMoveWindow: Bool { false }
+}
+
 @MainActor
 final class MiniCollectionNSView: NSView, NSDraggingSource {
     private weak var model: AppModel?
@@ -1031,6 +1035,7 @@ final class MiniCollectionNSView: NSView, NSDraggingSource {
 
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
+    override var mouseDownCanMoveWindow: Bool { false }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     required init?(coder: NSCoder) {
@@ -1366,6 +1371,9 @@ final class MiniCollectionNSView: NSView, NSDraggingSource {
 
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
+        hoverController?.endHover()
+        hoverController = nil
+        onHoverChange?(nil)
         if event.clickCount == 2 {
             let point = convert(event.locationInWindow, from: nil)
             if let index = indexForItem(at: point), entries.indices.contains(index) {
@@ -1631,30 +1639,37 @@ final class MiniCollectionNSView: NSView, NSDraggingSource {
     // MARK: 拖出 / 拖入（B8）
 
     private func beginDrag(for index: Int, event: NSEvent) {
+        hoverController?.endHover()
+        hoverController = nil
+        onHoverChange?(nil)
         guard let model, let archive = model.archive,
               entries.indices.contains(index) else { return }
         let clicked = entries[index]
         let targets: [ArchiveEntry]
         if selection.contains(clicked.id), selection.count > 1 {
-            targets = entries.filter { selection.contains($0.id) && !$0.isDirectory }
-        } else if !clicked.isDirectory {
+            targets = entries.filter { selection.contains($0.id) }
+        } else {
             setSelection([clicked.id])
             targets = [clicked]
-        } else {
-            targets = []
         }
         guard !targets.isEmpty else { return }
+        model.beginInternalDrag(
+            archive: archive,
+            paths: targets.map(\.path)
+        )
         var items: [NSDraggingItem] = []
         for entry in targets {
-            let provider = promiseStore.provider(
+            guard let writer = archiveDragWriter(
                 for: entry,
                 archive: archive,
-                model: model
-            )
-            let item = NSDraggingItem(pasteboardWriter: provider)
+                model: model,
+                promiseStore: promiseStore
+            ) else { continue }
+            let item = NSDraggingItem(pasteboardWriter: writer)
+            let itemIndex = entries.firstIndex(where: { $0.id == entry.id }) ?? index
             let rect = NSRect(
-                x: rectForItem(index).midX - 22,
-                y: rectForItem(index).midY - 22,
+                x: rectForItem(itemIndex).midX - 22,
+                y: rectForItem(itemIndex).midY - 22,
                 width: 44,
                 height: 44
             )
@@ -1664,6 +1679,10 @@ final class MiniCollectionNSView: NSView, NSDraggingSource {
             )
             item.setDraggingFrame(rect, contents: image)
             items.append(item)
+        }
+        guard !items.isEmpty else {
+            model.endInternalDrag()
+            return
         }
         let session = beginDraggingSession(
             with: items,
@@ -1681,9 +1700,73 @@ final class MiniCollectionNSView: NSView, NSDraggingSource {
         .copy
     }
 
+    func draggingSession(
+        _ session: NSDraggingSession,
+        willBeginAt screenPoint: NSPoint
+    ) {
+        ArchiveDragPasteboard.mark(
+            session.draggingPasteboard,
+            payload: model?.activeInternalDrag
+        )
+        OneZipDiagnostics.log(
+            "drag",
+            "mini willBegin types=\(session.draggingPasteboard.types?.count ?? 0)"
+        )
+    }
+
+    func draggingSession(
+        _ session: NSDraggingSession,
+        movedTo screenPoint: NSPoint
+    ) {
+        OneZipDiagnostics.log(
+            "drag",
+            "mini moved point=\(Int(screenPoint.x)),\(Int(screenPoint.y))"
+        )
+    }
+
+    func draggingSession(
+        _ session: NSDraggingSession,
+        endedAt screenPoint: NSPoint,
+        operation: NSDragOperation
+    ) {
+        OneZipDiagnostics.log(
+            "drag",
+            "mini ended op=\(operation.rawValue) point=\(Int(screenPoint.x)),\(Int(screenPoint.y))"
+        )
+        guard let model else { return }
+        if operation.isEmpty {
+            model.cancelPendingDragPreparations()
+        }
+        model.endInternalDrag()
+    }
+
+    private func dropDestinationPath(for sender: NSDraggingInfo) -> String? {
+        guard let model else { return nil }
+        let point = convert(sender.draggingLocation, from: nil)
+        if let index = indexForItem(at: point),
+           entries.indices.contains(index),
+           entries[index].isDirectory {
+            return entries[index].path
+        }
+        return model.currentPath
+    }
+
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        if sender.draggingPasteboard.types?.contains(ArchiveDragPasteboard.type) == true {
-            return []
+        if let payload = ArchiveDragPasteboard.payload(
+            from: sender.draggingPasteboard
+        ) ?? model?.activeInternalDrag {
+            guard let model, let archive = model.archive,
+                  model.canEditCurrentArchive else { return [] }
+            let sameArchive = payload.archivePath
+                == archive.url.standardizedFileURL.path
+            if sameArchive {
+                return []
+            }
+            guard !ArchiveDragPasteboard.fileURLs(
+                from: sender.draggingPasteboard
+            ).isEmpty else { return [] }
+            OneZipDiagnostics.log("drag", "mini validateDrop cross-archive")
+            return .copy
         }
         return .copy
     }
@@ -1693,15 +1776,30 @@ final class MiniCollectionNSView: NSView, NSDraggingSource {
     }
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        if sender.draggingPasteboard.types?.contains(ArchiveDragPasteboard.type) == true {
-            return false
+        if let payload = ArchiveDragPasteboard.payload(
+            from: sender.draggingPasteboard
+        ) ?? model?.activeInternalDrag {
+            guard let model, let archive = model.archive,
+                  model.canEditCurrentArchive,
+                  payload.archivePath != archive.url.standardizedFileURL.path,
+                  let destinationPath = dropDestinationPath(for: sender) else {
+                return false
+            }
+            let urls = ArchiveDragPasteboard.fileURLs(
+                from: sender.draggingPasteboard
+            )
+            guard !urls.isEmpty else { return false }
+            OneZipDiagnostics.log(
+                "drag",
+                "mini cross-archive acceptDrop count=\(urls.count)"
+            )
+            model.handleExternalDrop(urls, to: destinationPath)
+            return true
         }
-        guard let urls = sender.draggingPasteboard.readObjects(
-            forClasses: [NSURL.self],
-            options: [.urlReadingFileURLsOnly: true]
-        ) as? [URL], !urls.isEmpty else {
-            return false
-        }
+        let urls = ArchiveDragPasteboard.fileURLs(
+            from: sender.draggingPasteboard
+        )
+        guard !urls.isEmpty else { return false }
         model?.handleExternalDrop(urls)
         return true
     }

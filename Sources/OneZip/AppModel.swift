@@ -213,6 +213,34 @@ struct ArchiveListRow: Identifiable {
     var id: String { entry.id }
 }
 
+/// 顶部统计栏里的项目、文件夹、文件数量。
+struct ArchiveItemSummary: Equatable {
+    var total = 0
+    var folders = 0
+    var files = 0
+
+    static func make(from entries: [ArchiveEntry]) -> ArchiveItemSummary {
+        var summary = ArchiveItemSummary()
+        summary.add(entries)
+        return summary
+    }
+
+    mutating func add(_ entries: [ArchiveEntry]) {
+        for entry in entries {
+            total += 1
+            if entry.isDirectory {
+                folders += 1
+            } else {
+                files += 1
+            }
+        }
+    }
+
+    var localizedText: String {
+        LF("%lld 个项目 · %lld 个文件夹 · %lld 个文件", total, folders, files)
+    }
+}
+
 /// 检查器里的压缩包状态徽标。
 enum ArchiveEditStatus: Equatable {
     case editable
@@ -376,6 +404,12 @@ final class AppModel: ObservableObject {
     private var visibleEntriesCache: (key: VisibleEntriesCacheKey, entries: [ArchiveEntry])?
     private var archiveClipboard: ArchiveClipboardState?
     private(set) var activeInternalDrag: ArchiveDragPayload?
+    private var activeDragStagingPaths: Set<String> = []
+    private static var activeDragStagingPathsAll: Set<String> = []
+    private var sendStagingCleanupTimer: Timer?
+    private let sendStagingTTL: TimeInterval = 60 * 60
+    private let sendStagingLRUGrace: TimeInterval = 5 * 60
+    private let sendStagingLimit: Int64 = 2 * 1024 * 1024 * 1024
     private var suppressDirectoryPersistence = false
     private var directoryPersistenceTask: Task<Void, Never>?
 
@@ -391,6 +425,39 @@ final class AppModel: ObservableObject {
     private var cacheRoot: URL {
         fileManager.urls(for: .cachesDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("OneZip", isDirectory: true)
+    }
+
+    private var editSnapshotDirectory: URL {
+        cacheRoot.appendingPathComponent("EditHistory", isDirectory: true)
+    }
+
+    private var sendStagingRoot: URL {
+        cacheRoot.appendingPathComponent("SendStaging", isDirectory: true)
+    }
+
+    private var pendingDragStagingRoot: URL {
+        cacheRoot.appendingPathComponent("DragStagingTemp", isDirectory: true)
+    }
+
+    private func makeEditSnapshotURL(fileExtension: String) -> URL {
+        try? fileManager.createDirectory(
+            at: editSnapshotDirectory,
+            withIntermediateDirectories: true
+        )
+        return editSnapshotDirectory.appendingPathComponent(
+            ".onezip-undo-\(UUID().uuidString).\(fileExtension)"
+        )
+    }
+
+    private func cleanupEditHistorySnapshots() {
+        for url in editUndoStack {
+            try? fileManager.removeItem(at: url)
+        }
+        for url in editRedoStack {
+            try? fileManager.removeItem(at: url)
+        }
+        editUndoStack.removeAll()
+        editRedoStack.removeAll()
     }
 
     init() {
@@ -412,6 +479,14 @@ final class AppModel: ObservableObject {
         )
         removeTemporaryDirectories()
         trimCaches()
+        cleanupSendStagingIfNeeded()
+        let timer = Timer(timeInterval: 60, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.cleanupSendStagingIfNeeded()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        sendStagingCleanupTimer = timer
     }
 
     var searchActive: Bool {
@@ -797,6 +872,46 @@ final class AppModel: ObservableObject {
         return sorted
     }
 
+    /// 当前文件夹的统计（图标/列表视图顶部展示）。
+    var currentDirectorySummary: ArchiveItemSummary {
+        ArchiveItemSummary.make(from: visibleEntries)
+    }
+
+    /// 分栏视图顶部统计：把当前已经打开的每一栏（从根到 currentPath）加起来。
+    var columnViewSummary: ArchiveItemSummary {
+        guard let archive else { return ArchiveItemSummary() }
+        if searchActive {
+            let query = searchText.folding(
+                options: [.caseInsensitive, .diacriticInsensitive],
+                locale: .current
+            )
+            return ArchiveItemSummary.make(from: archive.entries.filter {
+                $0.path.folding(
+                    options: [.caseInsensitive, .diacriticInsensitive],
+                    locale: .current
+                ).contains(query)
+            })
+        }
+        var prefixes = [""]
+        if !currentPath.isEmpty {
+            var accumulated = ""
+            for component in currentPath.split(
+                separator: "/",
+                omittingEmptySubsequences: true
+            ) {
+                let piece = String(component)
+                accumulated = accumulated.isEmpty ? piece : accumulated + "/" + piece
+                guard entriesByPath[accumulated]?.isDirectory == true else { break }
+                prefixes.append(accumulated)
+            }
+        }
+        var summary = ArchiveItemSummary()
+        for prefix in prefixes {
+            summary.add(entriesByParent[prefix] ?? [])
+        }
+        return summary
+    }
+
     /// 列表视图的行：展开的文件夹会把自己的子项目（递归）插在后面。
     var listRows: [ArchiveListRow] {
         let top = visibleEntries
@@ -835,6 +950,50 @@ final class AppModel: ObservableObject {
             expandedFolders = expandedFolders.filter { !$0.hasPrefix(prefix) }
         } else {
             expandedFolders.insert(path)
+        }
+    }
+
+    private func filteredListChildren(of path: String) -> [ArchiveEntry] {
+        let children = entriesByParent[path] ?? []
+        return showsAuxiliaryFiles
+            ? children
+            : children.filter { !ArchiveAuxiliaryItemFilter.isAuxiliary($0) }
+    }
+
+    private func expandableListFolderPaths() -> Set<String> {
+        guard !searchActive else { return [] }
+        var paths = Set<String>()
+        func visit(_ entries: [ArchiveEntry]) {
+            for entry in entries where entry.isDirectory {
+                let children = filteredListChildren(of: entry.path)
+                guard !children.isEmpty else { continue }
+                paths.insert(entry.path)
+                visit(children)
+            }
+        }
+        visit(visibleEntries)
+        return paths
+    }
+
+    var hasExpandableListFolders: Bool {
+        guard !searchActive else { return false }
+        return !expandableListFolderPaths().isEmpty
+    }
+
+    var areAllListFoldersExpanded: Bool {
+        guard !searchActive else { return false }
+        let expandable = expandableListFolderPaths()
+        return !expandable.isEmpty && expandable.isSubset(of: expandedFolders)
+    }
+
+    func toggleAllListFolders() {
+        guard !searchActive else { return }
+        let expandable = expandableListFolderPaths()
+        guard !expandable.isEmpty else { return }
+        if expandable.isSubset(of: expandedFolders) {
+            expandedFolders.subtract(expandable)
+        } else {
+            expandedFolders.formUnion(expandable)
         }
     }
 
@@ -2179,6 +2338,196 @@ final class AppModel: ObservableObject {
         return NSItemProvider()
     }
 
+    private func dragStagingKey(for entry: ArchiveEntry, archive: ArchiveContents) -> String {
+        let raw = [
+            archive.url.standardizedFileURL.path,
+            entry.path,
+            entry.isDirectory ? "directory" : "file",
+            String(entry.size),
+            String(entry.modified?.timeIntervalSince1970 ?? 0)
+        ].joined(separator: "|")
+        return SHA256.hash(data: Data(raw.utf8))
+            .map { String(format: "%02x", $0) }
+            .joined()
+    }
+
+    private func markDragStagingActive(_ directory: URL) {
+        let path = directory.standardizedFileURL.path
+        activeDragStagingPaths.insert(path)
+        Self.activeDragStagingPathsAll.insert(path)
+    }
+
+    private func clearDragStagingActivePaths() {
+        for path in activeDragStagingPaths {
+            Self.activeDragStagingPathsAll.remove(path)
+        }
+        activeDragStagingPaths.removeAll()
+    }
+
+    func stagedDragURL(for entry: ArchiveEntry, archive: ArchiveContents) -> URL? {
+        let directory = sendStagingRoot.appendingPathComponent(
+            dragStagingKey(for: entry, archive: archive),
+            isDirectory: true
+        )
+        if let contents = try? fileManager.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ), let existing = contents.first {
+            touchCacheFile(existing)
+            touchCacheFile(directory)
+            markDragStagingActive(directory)
+            return existing
+        }
+
+        guard !(isIndexing && !isArchiveFullyIndexed) else {
+            presentDragPreparationFailure(
+                title: "文件正在准备",
+                message: "请等压缩包内容加载完成后再拖动文件。"
+            )
+            return nil
+        }
+        guard !archive.isEncrypted || sessionPassword != nil else {
+            presentDragPreparationFailure(
+                title: "需要密码",
+                message: "请先按空格预览并输入密码，然后再拖动文件。"
+            )
+            return nil
+        }
+        cleanupSendStagingIfNeeded()
+
+        let tempDirectory = pendingDragStagingRoot.appendingPathComponent(
+            UUID().uuidString,
+            isDirectory: true
+        )
+        do {
+            try fileManager.createDirectory(at: tempDirectory, withIntermediateDirectories: true)
+        } catch {
+            OneZipDiagnostics.log("drag", "staging dir failed error=\(error.localizedDescription)")
+            presentDragPreparationFailure(
+                title: "无法准备拖拽文件",
+                message: "无法创建临时暂存目录：\(error.localizedDescription)"
+            )
+            return nil
+        }
+        defer { try? fileManager.removeItem(at: tempDirectory) }
+
+        activeDragPreparations += 1
+        defer { activeDragPreparations = max(0, activeDragPreparations - 1) }
+        OneZipDiagnostics.log("drag", "staging start")
+        let request = ExtractionRequest(
+            archiveURL: archive.url,
+            destinationURL: tempDirectory,
+            selectedPaths: [entry.path],
+            legacyEncoding: archive.legacyEncoding,
+            password: sessionPassword
+        )
+        if let error = ArchiveDragStagingExtractor.extract(request) {
+            OneZipDiagnostics.log("drag", "staging failed error=\(error.localizedDescription)")
+            reportDragPreparationFailure(error)
+            return nil
+        }
+        guard let source = findExtractedItem(for: entry, in: tempDirectory) else {
+            OneZipDiagnostics.log("drag", "staging missing item")
+            presentDragPreparationFailure(
+                title: "无法准备拖拽文件",
+                message: "解压后没有找到要拖动的项目。"
+            )
+            return nil
+        }
+        do {
+            if fileManager.fileExists(atPath: directory.path) {
+                try fileManager.removeItem(at: directory)
+            }
+            try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+            let destination = directory.appendingPathComponent(source.lastPathComponent)
+            try fileManager.moveItem(at: source, to: destination)
+            touchCacheFile(destination)
+            touchCacheFile(directory)
+            markDragStagingActive(directory)
+            OneZipDiagnostics.log("drag", "staging finish")
+            return destination
+        } catch {
+            OneZipDiagnostics.log("drag", "staging move failed error=\(error.localizedDescription)")
+            presentDragPreparationFailure(
+                title: "无法准备拖拽文件",
+                message: "无法写入临时暂存目录：\(error.localizedDescription)"
+            )
+            return nil
+        }
+    }
+
+    private func presentDragPreparationFailure(title: String, message: String) {
+        guard alert == nil else { return }
+        alert = AppAlert(title: title, message: message)
+    }
+
+    private func reportDragPreparationFailure(_ error: Error) {
+        if let archiveError = error as? ArchiveError {
+            switch archiveError {
+            case .cancelled:
+                return
+            case .passwordRequired:
+                presentDragPreparationFailure(
+                    title: "需要密码",
+                    message: "请先按空格预览并输入密码，然后再拖动文件。"
+                )
+            case .wrongPassword:
+                presentDragPreparationFailure(
+                    title: "密码错误",
+                    message: "请重新输入压缩包密码后再拖动文件。"
+                )
+            default:
+                presentDragPreparationFailure(
+                    title: "无法准备拖拽文件",
+                    message: archiveError.localizedDescription
+                )
+            }
+        } else {
+            presentDragPreparationFailure(
+                title: "无法准备拖拽文件",
+                message: error.localizedDescription
+            )
+        }
+    }
+
+    func cleanupSendStagingIfNeeded() {
+        guard let directories = try? fileManager.contentsOfDirectory(
+            at: sendStagingRoot,
+            includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+        let now = Date()
+        var records: [(url: URL, path: String, date: Date, size: Int64)] = []
+        for directory in directories {
+            guard (try? directory.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true else {
+                continue
+            }
+            let path = directory.standardizedFileURL.path
+            let isActive = Self.activeDragStagingPathsAll.contains(path)
+            let date = (try? directory.resourceValues(forKeys: [.contentModificationDateKey]))?
+                .contentModificationDate ?? .distantPast
+            if !isActive, now.timeIntervalSince(date) > sendStagingTTL {
+                try? fileManager.removeItem(at: directory)
+                continue
+            }
+            let size = cacheFiles(in: directory).reduce(Int64(0)) {
+                $0 + cacheFileSize($1)
+            }
+            records.append((directory, path, date, size))
+        }
+        var total = records.reduce(Int64(0)) { $0 + $1.size }
+        guard total > sendStagingLimit else { return }
+        let candidates = records.filter { record in
+            !Self.activeDragStagingPathsAll.contains(record.path)
+                && now.timeIntervalSince(record.date) >= sendStagingLRUGrace
+        }.sorted { $0.date < $1.date }
+        for record in candidates where total > sendStagingLimit {
+            try? fileManager.removeItem(at: record.url)
+            total -= record.size
+        }
+    }
+
     func writeDraggedEntry(
         _ entry: ArchiveEntry,
         from archive: ArchiveContents,
@@ -2209,6 +2558,7 @@ final class AppModel: ObservableObject {
             activeDragPreparations = max(0, activeDragPreparations - 1)
             await dragLimiter.release()
             OneZipDiagnostics.log("drag", "failed error=\(error.localizedDescription)")
+            reportDragPreparationFailure(error)
             throw error
         }
     }
@@ -2219,6 +2569,7 @@ final class AppModel: ObservableObject {
                 at: cacheRoot.appendingPathComponent(name, isDirectory: true)
             )
         }
+        clearDragStagingActivePaths()
         activeDragPreparations = 0
         OneZipDiagnostics.log("drag", "cancelled")
     }
@@ -2243,6 +2594,7 @@ final class AppModel: ObservableObject {
 
     func endInternalDrag() {
         activeInternalDrag = nil
+        clearDragStagingActivePaths()
         OneZipDiagnostics.log("drag", "endInternal")
     }
 
@@ -2732,7 +3084,7 @@ final class AppModel: ObservableObject {
         showMainWindow()
     }
 
-    func addFilesToCurrentArchive() {
+    func addFilesToCurrentArchive(to targetPath: String? = nil) {
         if isDraftArchive {
             addFilesToDraft()
             return
@@ -2745,7 +3097,7 @@ final class AppModel: ObservableObject {
         panel.canChooseFiles = true
         panel.canChooseDirectories = true
         guard panel.runModal() == .OK else { return }
-        handleExternalDrop(panel.urls)
+        handleExternalDrop(panel.urls, to: targetPath)
     }
 
     private func addDraftFolder(path: String) -> Bool {
@@ -2860,8 +3212,9 @@ final class AppModel: ObservableObject {
         return targetRoots
     }
 
-    func createFolder() {
+    func createFolder(in targetPath: String? = nil) {
         guard let archive, canEditCurrentArchive, !isBusy else { return }
+        let destinationPath = targetPath ?? currentPath
         guard let input = TextInputPrompt.request(
             title: "新建文件夹",
             message: "文件夹将创建在当前目录中。",
@@ -2877,7 +3230,7 @@ final class AppModel: ObservableObject {
             )
             return
         }
-        let path = currentPath.isEmpty ? name : currentPath + "/" + name
+        let path = destinationPath.isEmpty ? name : destinationPath + "/" + name
         if isDraftArchive {
             _ = addDraftFolder(path: path)
             return
@@ -3208,8 +3561,9 @@ final class AppModel: ObservableObject {
         archiveClipboard = nil
     }
 
-    func pasteIntoArchive(asMove: Bool = false) {
+    func pasteIntoArchive(asMove: Bool = false, to targetPath: String? = nil) {
         guard let archive, canEditCurrentArchive, !isBusy else { return }
+        let destinationPath = targetPath ?? currentPath
         if let state = archiveClipboard,
            state.pasteboardChangeCount == NSPasteboard.general.changeCount {
             guard state.archiveURL.standardizedFileURL == archive.url.standardizedFileURL else {
@@ -3221,7 +3575,7 @@ final class AppModel: ObservableObject {
             }
             transferArchiveEntries(
                 state.paths,
-                to: currentPath,
+                to: destinationPath,
                 copy: asMove ? false : state.mode == .copy,
                 archive: archive
             )
@@ -3235,7 +3589,7 @@ final class AppModel: ObservableObject {
                 message: "外部文件将以添加方式放入压缩包；为避免误删源文件，不会自动删除原位置文件。"
             )
         }
-        handleExternalDrop(urls)
+        handleExternalDrop(urls, to: destinationPath)
     }
 
     func moveClipboardIntoArchive() {
@@ -3751,6 +4105,7 @@ final class AppModel: ObservableObject {
     }
 
     func prepareForWindowClose() {
+        cleanupEditHistorySnapshots()
         cancelPendingExtractionPanel()
         previewTask?.cancel()
         previewPreparationTask?.cancel()
@@ -3758,8 +4113,9 @@ final class AppModel: ObservableObject {
         QuickLookCoordinator.shared.close()
     }
 
-    func handleExternalDrop(_ urls: [URL]) {
+    func handleExternalDrop(_ urls: [URL], to targetPath: String? = nil) {
         guard !urls.isEmpty else { return }
+        let destinationPath = targetPath ?? currentPath
         if isDraftArchive {
             appendDraftSources(urls)
             return
@@ -3814,7 +4170,6 @@ final class AppModel: ObservableObject {
             return
         }
 
-        let destinationPath = currentPath
         let existingNames = Set(
             archive.entries
                 .filter { $0.parentPath == destinationPath }
@@ -3921,6 +4276,7 @@ final class AppModel: ObservableObject {
         to destinationPath: String,
         copy: Bool,
         archive: ArchiveContents,
+        selectTransferredEntries: Bool = false,
         onSuccess: (() -> Void)? = nil
     ) {
         OneZipDiagnostics.log(
@@ -4006,7 +4362,9 @@ final class AppModel: ObservableObject {
         }
         searchText = ""
         let selectionAfterTransfer: [String]
-        if move, destinationPath != currentPath {
+        if selectTransferredEntries {
+            selectionAfterTransfer = addedPaths
+        } else if move, destinationPath != currentPath {
             selectionAfterTransfer = destinationPath.isEmpty
                 ? []
                 : [destinationPath]
@@ -4902,8 +5260,7 @@ final class AppModel: ObservableObject {
         let originalURL = archive.url
         let working = originalURL.deletingLastPathComponent()
             .appendingPathComponent(".onezip-edit-\(UUID().uuidString).\(originalURL.pathExtension)")
-        let currentSnapshot = originalURL.deletingLastPathComponent()
-            .appendingPathComponent(".onezip-undo-\(UUID().uuidString).\(originalURL.pathExtension)")
+        let currentSnapshot = makeEditSnapshotURL(fileExtension: originalURL.pathExtension)
         let password = sessionPasswordArchivePath == originalURL.standardizedFileURL.path ? sessionPassword : nil
         operation = OperationState(title: "正在\(actionName)", isRunning: true)
         ProgressCenter.shared.enqueue(title: "正在\(actionName)") { [weak self] report in
@@ -4965,8 +5322,7 @@ final class AppModel: ObservableObject {
         let originalURL = original.url
         let originalModDate = (try? originalURL.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
         let originalSize = (try? originalURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize
-        let snapshotURL = originalURL.deletingLastPathComponent()
-            .appendingPathComponent(".onezip-undo-\(UUID().uuidString).\(originalURL.pathExtension)")
+        let snapshotURL = makeEditSnapshotURL(fileExtension: originalURL.pathExtension)
         let temporaryURL = originalURL.deletingLastPathComponent()
             .appendingPathComponent(
                 ".onezip-edit-\(UUID().uuidString).\(originalURL.pathExtension)"
@@ -5830,8 +6186,10 @@ final class AppModel: ObservableObject {
     }
 
     func cleanupTemporaryFiles() {
+        cleanupEditHistorySnapshots()
         cleanupDraftStaging()
         removeTemporaryDirectories()
+        cleanupSendStagingIfNeeded()
     }
 
     private func loadImageThumbnail(
@@ -5957,7 +6315,7 @@ final class AppModel: ObservableObject {
 
     private func removeTemporaryDirectories() {
         for name in [
-            "Preview", "Drag", "DragPromise", "Hover", "Nested", "Reveal",
+            "Preview", "Drag", "DragPromise", "DragStagingTemp", "Hover", "Nested", "Reveal",
             "Application", "Font", "ThumbnailSource"
         ] {
             try? fileManager.removeItem(

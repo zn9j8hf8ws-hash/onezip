@@ -136,7 +136,9 @@ public final class OneZipLocalization: @unchecked Sendable {
             ("^压缩比异常：展开后约是压缩包的 (\\d+) 倍，可能是压缩炸弹，请确认目标磁盘容量充足。$", "Suspicious compression ratio: expanded size is about $1× the archive, which may be a zip bomb. Make sure the destination disk has enough space."),
             ("^有 (\\d+) 个项目未单独落盘：它们与包内其他条目同名（大小写或字形不同），只能保留其中一个。$", "$1 items were not written separately: they share a name (differing only in case or normalization) with other entries, so only one could be kept."),
             ("^压缩包中没有找到“(.+)”，无法重新打开包内版本。$", "“$1” was not found in the archive; cannot restore the in-archive version."),
-            ("^无法重新打开包内版本$", "Cannot restore the in-archive version")
+            ("^无法重新打开包内版本$", "Cannot restore the in-archive version"),
+            ("^复制到「(.+)」$", "Copy to “$1”"),
+            ("^移入「(.+)」$", "Move to “$1”")
         ]
         for (pattern, replacement) in rules {
             guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }

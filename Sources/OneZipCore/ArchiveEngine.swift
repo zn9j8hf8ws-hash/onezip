@@ -725,6 +725,14 @@ public final class ArchiveEngine: @unchecked Sendable {
         progress: ProgressHandler?,
         append: Bool = false
     ) async throws {
+        if format == .zip, let password = request.password, !password.isEmpty {
+            let isASCII = password.utf8.allSatisfy { $0 < 0x80 }
+            if !isASCII || password.utf8.count >= 100 {
+                throw ArchiveError.failed(
+                    "ZIP 加密密码仅支持英文字符、数字和符号，且长度需少于 100 个字符；使用中文密码请改用 7z 格式。"
+                )
+            }
+        }
         var arguments = [
             append ? "u" : "a", "-y", "-bb1", "-bsp1", "-bso1", "-sccUTF-8",
             "-snl",
@@ -790,7 +798,18 @@ public final class ArchiveEngine: @unchecked Sendable {
             workingDirectory: workingDirectory
         )
         guard result.status == 0 else {
-            throw classifyFailure(output: result.combinedOutput, status: result.status)
+            if format == .zip,
+               request.password?.isEmpty == false,
+               result.combinedOutput.lowercased().contains("e_invalidarg") {
+                throw ArchiveError.failed(
+                    "ZIP 加密密码无效：仅支持英文字符、数字和符号，且长度需少于 100 个字符。"
+                )
+            }
+            throw classifyFailure(
+                output: result.combinedOutput,
+                status: result.status,
+                passwordPromptImpliesRequired: false
+            )
         }
     }
 
@@ -1448,12 +1467,17 @@ public final class ArchiveEngine: @unchecked Sendable {
         return mapped
     }
 
-    private func classifyFailure(output: String, status: Int32) -> ArchiveError {
+    private func classifyFailure(
+        output: String,
+        status: Int32,
+        passwordPromptImpliesRequired: Bool = true
+    ) -> ArchiveError {
         let lower = output.lowercased()
         if lower.contains("wrong password") || lower.contains("password is incorrect") {
             return .wrongPassword
         }
-        if lower.contains("enter password") || lower.contains("encrypted archive") {
+        if passwordPromptImpliesRequired,
+           lower.contains("enter password") || lower.contains("encrypted archive") {
             return .passwordRequired
         }
         if lower.contains("unsupported method") {
@@ -1640,25 +1664,17 @@ public final class ArchiveEngine: @unchecked Sendable {
             "engine",
             "start \(operation) password=\(hasPassword)"
         )
-        let processExecutableURL: URL
-        let processArguments: [String]
-        let inputScript: String?
-
+        let processExecutableURL = executableURL
+        let processArguments = arguments
+        let passwordInput: Data?
         if hasPassword {
-            let expectURL = URL(fileURLWithPath: "/usr/bin/expect")
-            guard fileManager.isExecutableFile(atPath: expectURL.path) else {
-                throw ArchiveError.toolMissing
-            }
-            processExecutableURL = expectURL
-            processArguments = ["-f", "/dev/stdin", executableURL.path] + arguments
-            inputScript = expectScript(
-                password: password ?? "",
-                maximumPasswordSends: Self.maximumPasswordSends(passwordVerification: passwordVerification)
+            let line = (password ?? "") + "\n"
+            let sends = Self.maximumPasswordSends(
+                passwordVerification: passwordVerification
             )
+            passwordInput = Data(String(repeating: line, count: sends).utf8)
         } else {
-            processExecutableURL = executableURL
-            processArguments = arguments
-            inputScript = nil
+            passwordInput = nil
         }
 
         let process = Process()
@@ -1722,8 +1738,8 @@ public final class ArchiveEngine: @unchecked Sendable {
                     if cancellationFlag.isSet {
                         launchState.terminateIfLaunched(process)
                     }
-                    if let inputScript {
-                        stdinPipe.fileHandleForWriting.write(Data(inputScript.utf8))
+                    if let passwordInput {
+                        stdinPipe.fileHandleForWriting.write(passwordInput)
                     }
                     try? stdinPipe.fileHandleForWriting.close()
                 } catch {
@@ -2482,34 +2498,6 @@ public final class ArchiveEngine: @unchecked Sendable {
         passwordVerification ? 2 : 1
     }
 
-    private func expectScript(password: String, maximumPasswordSends: Int) -> String {
-        let passwordHex = Data(password.utf8)
-            .map { String(format: "%02x", $0) }
-            .joined()
-        return """
-        set timeout 3600
-        set stty_init "-echo"
-        set password [binary format H* "\(passwordHex)"]
-        set sends 0
-        set maximumSends \(maximumPasswordSends)
-        spawn [lindex $argv 0] {*}[lrange $argv 1 end]
-        send -- "$password\\r"
-        incr sends
-        expect {
-            -re "(?i)(enter|verify) password:" {
-                if {$sends < $maximumSends} {
-                    send -- "$password\\r"
-                    incr sends
-                }
-                exp_continue
-            }
-            eof {}
-            timeout { exit 124 }
-        }
-        set result [wait]
-        exit [lindex $result 3]
-        """
-    }
 }
 
 private extension URL {

@@ -363,10 +363,11 @@ struct ArchiveTableView: NSViewRepresentable {
                 return nil
             }
             let entry = rows[row].entry
-            return promiseStore.provider(
+            return archiveDragWriter(
                 for: entry,
                 archive: archive,
-                model: model
+                model: model,
+                promiseStore: promiseStore
             )
         }
 
@@ -383,8 +384,16 @@ struct ArchiveTableView: NSViewRepresentable {
             guard let model,
                   let archive,
                   model.canEditCurrentArchive,
-                  let payload = model.activeInternalDrag,
-                  payload.archivePath == archive.url.standardizedFileURL.path else {
+                  let payload = ArchiveDragPasteboard.payload(
+                      from: info.draggingPasteboard
+                  ) ?? model.activeInternalDrag else {
+                return []
+            }
+            let sameArchive = payload.archivePath == archive.url.standardizedFileURL.path
+            if !sameArchive,
+               ArchiveDragPasteboard.fileURLs(
+                   from: info.draggingPasteboard
+               ).isEmpty {
                 return []
             }
             if rows.indices.contains(row), rows[row].entry.isDirectory {
@@ -392,6 +401,7 @@ struct ArchiveTableView: NSViewRepresentable {
             } else {
                 tableView.setDropRow(-1, dropOperation: .on)
             }
+            if !sameArchive { return .copy }
             return NSEvent.modifierFlags.contains(.option) ? .copy : .move
         }
 
@@ -407,7 +417,10 @@ struct ArchiveTableView: NSViewRepresentable {
             if let archive, !paths.isEmpty {
                 model?.beginInternalDrag(archive: archive, paths: paths)
             }
-            ArchiveDragPasteboard.mark(session.draggingPasteboard)
+            ArchiveDragPasteboard.mark(
+                session.draggingPasteboard,
+                payload: model?.activeInternalDrag
+            )
         }
 
         func tableView(
@@ -426,7 +439,9 @@ struct ArchiveTableView: NSViewRepresentable {
                     == model.archive?.url.standardizedFileURL.path else {
                 return false
             }
-            guard let payload = model.activeInternalDrag else { return false }
+            guard let payload = ArchiveDragPasteboard.payload(
+                from: info.draggingPasteboard
+            ) ?? model.activeInternalDrag else { return false }
             let destinationPath: String
             if dropOperation == .on,
                rows.indices.contains(row),
@@ -434,6 +449,18 @@ struct ArchiveTableView: NSViewRepresentable {
                 destinationPath = rows[row].entry.path
             } else {
                 destinationPath = model.currentPath
+            }
+            if payload.archivePath != archive.url.standardizedFileURL.path {
+                let urls = ArchiveDragPasteboard.fileURLs(
+                    from: info.draggingPasteboard
+                )
+                guard !urls.isEmpty else { return false }
+                OneZipDiagnostics.log(
+                    "drag",
+                    "table cross-archive acceptDrop count=\(urls.count)"
+                )
+                model.handleExternalDrop(urls, to: destinationPath)
+                return true
             }
             model.transferArchiveEntries(
                 payload.entryPaths,
@@ -593,8 +620,32 @@ final class ArchiveTableRowView: NSTableRowView {
     }
 }
 
+private final class ArchiveTreeGuideView: NSView {
+    var depth: Int = 0 {
+        didSet {
+            if depth != oldValue { needsDisplay = true }
+        }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.clear.setFill()
+        bounds.fill()
+        guard depth > 0 else { return }
+        NSColor.separatorColor.withAlphaComponent(0.45).setStroke()
+        let path = NSBezierPath()
+        path.lineWidth = 1
+        for level in 0..<depth {
+            let x = 3 + CGFloat(level) * 16 + 7
+            path.move(to: NSPoint(x: x, y: 0))
+            path.line(to: NSPoint(x: x, y: bounds.height))
+        }
+        path.stroke()
+    }
+}
+
 @MainActor
 private final class ArchiveNameCellView: NSTableCellView {
+    private let treeGuides = ArchiveTreeGuideView()
     private let disclosureButton = NSButton()
     private let archiveIcon = NSImageView()
     private let label = NSTextField(labelWithString: "")
@@ -607,6 +658,7 @@ private final class ArchiveNameCellView: NSTableCellView {
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
+        treeGuides.translatesAutoresizingMaskIntoConstraints = false
         disclosureButton.translatesAutoresizingMaskIntoConstraints = false
         disclosureButton.isBordered = false
         disclosureButton.imagePosition = .imageOnly
@@ -621,9 +673,16 @@ private final class ArchiveNameCellView: NSTableCellView {
         label.translatesAutoresizingMaskIntoConstraints = false
         label.lineBreakMode = .byTruncatingMiddle
         label.font = .systemFont(ofSize: 13)
+        addSubview(treeGuides)
         addSubview(disclosureButton)
         addSubview(archiveIcon)
         addSubview(label)
+        NSLayoutConstraint.activate([
+            treeGuides.leadingAnchor.constraint(equalTo: leadingAnchor),
+            treeGuides.trailingAnchor.constraint(equalTo: trailingAnchor),
+            treeGuides.topAnchor.constraint(equalTo: topAnchor),
+            treeGuides.bottomAnchor.constraint(equalTo: bottomAnchor)
+        ])
         let leading = disclosureButton.leadingAnchor.constraint(
             equalTo: leadingAnchor,
             constant: 3
@@ -663,6 +722,7 @@ private final class ArchiveNameCellView: NSTableCellView {
         thumbnailTask?.cancel()
         hoverController?.endHover()
         currentEntryID = entry.id
+        treeGuides.depth = depth
         chevronLeading?.constant = 3 + CGFloat(depth) * 16
         if entry.isDirectory && hasChildren {
             disclosureButton.isHidden = false

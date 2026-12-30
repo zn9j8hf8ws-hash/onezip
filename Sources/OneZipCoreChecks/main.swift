@@ -305,6 +305,67 @@ do {
         password: "中文密码123"
     )
     try expect(created.entries.contains { $0.name == "说明.txt" }, "安全密码创建失败")
+    // 中文密码建 7z 后，必须能用原密码被外部 7zz 独立验证，不能只靠 OneZip 自产自销。
+    try runTool(
+        try engine.executableURL().path,
+        ["t", "-p中文密码123", createdURL.path]
+    )
+    let externalCnZipURL = root.appendingPathComponent("external-chinese-password.zip")
+    try runTool(
+        "/usr/bin/zip",
+        ["-q", "-P", "中文密码123", externalCnZipURL.path, source.lastPathComponent],
+        workingDirectory: root
+    )
+    let externalCnZipList = try await engine.list(
+        archiveURL: externalCnZipURL,
+        password: "中文密码123"
+    )
+    try expect(
+        externalCnZipList.entries.contains { $0.name == "说明.txt" },
+        "外部中文密码 ZIP 列表失败"
+    )
+    try await engine.testArchive(externalCnZipURL, password: "中文密码123")
+    do {
+        try await engine.testArchive(externalCnZipURL, password: "错误密码")
+        throw CheckFailure.failed("外部中文密码 ZIP 未拒绝错误密码")
+    } catch ArchiveError.wrongPassword {
+        // Expected.
+    }
+    let zipChineseURL = root.appendingPathComponent("zip-chinese-password.zip")
+    var zipChineseRejected = false
+    do {
+        try await engine.create(PackagingRequest(
+            sources: [source],
+            destinationURL: zipChineseURL,
+            format: .zip,
+            password: "中文密码123"
+        ))
+    } catch {
+        zipChineseRejected = error.localizedDescription.contains("ZIP 加密密码仅支持")
+    }
+    try expect(zipChineseRejected, "加密 ZIP 的中文密码未被提前拒绝并给出明确提示")
+    let zipLongURL = root.appendingPathComponent("zip-long-password.zip")
+    var zipLongRejected = false
+    do {
+        try await engine.create(PackagingRequest(
+            sources: [source],
+            destinationURL: zipLongURL,
+            format: .zip,
+            password: String(repeating: "a", count: 100)
+        ))
+    } catch {
+        zipLongRejected = error.localizedDescription.contains("ZIP 加密密码仅支持")
+    }
+    try expect(zipLongRejected, "加密 ZIP 的 100 字符密码未被提前拒绝")
+    let zip99URL = root.appendingPathComponent("zip-99-password.zip")
+    let zip99Password = String(repeating: "a", count: 99)
+    try await engine.create(PackagingRequest(
+        sources: [source],
+        destinationURL: zip99URL,
+        format: .zip,
+        password: zip99Password
+    ))
+    try await engine.testArchive(zip99URL, password: zip99Password)
     do {
         try await engine.removeEntries(
             from: createdURL,

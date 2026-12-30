@@ -6,7 +6,7 @@
 
 - 语言 / 框架：Swift、SwiftUI + AppKit（含内置 C 库 `CLibdeflate`）
 - 最低系统：macOS 14 Sonoma
-- 当前版本：0.8.1（Build 20）
+- 当前版本：1.0.0（Build 21）
 - 架构：仅 Apple Silicon（arm64），不提供 Intel 版本
 - 界面语言：简体中文、英文（跟随系统、简体中文、English 三档，切换后重启生效）
 - 定位：个人使用、非商业发布，无内购、无试用计时、无功能锁
@@ -166,7 +166,7 @@
 
 从 GitHub Releases 下载最新的 `OneZip-<版本>.zip`，解压后把 `OneZip.app` 拖进 `/Applications`。
 
-当前 `v0.8.0` Release 里的安装包使用 **ad-hoc 临时签名**，不含任何开发者证书信息，也没有走 Apple 公证流程。首次打开时系统可能提示「无法验证开发者」——可以在「系统设置 → 隐私与安全性」里点「仍要打开」，或执行：
+当前 `v1.0.0` Release 里的安装包使用 **ad-hoc 临时签名**，不含任何开发者证书信息，也没有走 Apple 公证流程。首次打开时系统可能提示「无法验证开发者」——可以在「系统设置 → 隐私与安全性」里点「仍要打开」，或执行：
 
 ```bash
 xattr -dr com.apple.quarantine /Applications/OneZip.app

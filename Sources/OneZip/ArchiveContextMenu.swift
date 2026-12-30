@@ -5,14 +5,16 @@ import OneZipCore
 final class ArchiveContextMenuController: NSObject, NSMenuDelegate {
     private weak var model: AppModel?
     private var contextEntry: ArchiveEntry?
+    private var contextColumnPath: String?
     private var actions: [String: () -> Void] = [:]
 
     init(model: AppModel) {
         self.model = model
     }
 
-    func menu(for entry: ArchiveEntry?) -> NSMenu {
+    func menu(for entry: ArchiveEntry?, columnPath: String? = nil) -> NSMenu {
         contextEntry = entry
+        contextColumnPath = entry == nil ? columnPath : nil
         actions = [:]
         let menu = NSMenu()
         menu.delegate = self
@@ -139,23 +141,24 @@ final class ArchiveContextMenuController: NSObject, NSMenuDelegate {
             return
         }
 
+        let blankTargetPath = contextColumnPath
         add(
             menu,
             "新建文件夹…",
             enabled: model.canEditCurrentArchive && !model.isBusy,
-            action: { model.createFolder() }
+            action: { model.createFolder(in: blankTargetPath) }
         )
         add(
             menu,
             "添加文件…",
             enabled: model.canEditCurrentArchive && !model.isBusy,
-            action: { model.addFilesToCurrentArchive() }
+            action: { model.addFilesToCurrentArchive(to: blankTargetPath) }
         )
         add(
             menu,
             "粘贴",
             enabled: model.canPasteIntoArchive,
-            action: { model.pasteIntoArchive() }
+            action: { model.pasteIntoArchive(to: blankTargetPath) }
         )
         add(
             menu,

@@ -231,10 +231,11 @@ struct ArchiveCollectionBrowser: NSViewRepresentable {
                 return nil
             }
             let entry = entries[indexPath.item]
-            return promiseStore.provider(
+            return archiveDragWriter(
                 for: entry,
                 archive: archive,
-                model: model
+                model: model,
+                promiseStore: promiseStore
             )
         }
 
@@ -253,7 +254,10 @@ struct ArchiveCollectionBrowser: NSViewRepresentable {
             if let archive, !paths.isEmpty {
                 model?.beginInternalDrag(archive: archive, paths: paths)
             }
-            ArchiveDragPasteboard.mark(session.draggingPasteboard)
+            ArchiveDragPasteboard.mark(
+                session.draggingPasteboard,
+                payload: model?.activeInternalDrag
+            )
         }
 
         func collectionView(
@@ -269,8 +273,16 @@ struct ArchiveCollectionBrowser: NSViewRepresentable {
             guard let model,
                   model.canEditCurrentArchive,
                   let archive,
-                  let payload = model.activeInternalDrag,
-                  payload.archivePath == archive.url.standardizedFileURL.path else {
+                  let payload = ArchiveDragPasteboard.payload(
+                      from: draggingInfo.draggingPasteboard
+                  ) ?? model.activeInternalDrag else {
+                return []
+            }
+            let sameArchive = payload.archivePath == archive.url.standardizedFileURL.path
+            if !sameArchive,
+               ArchiveDragPasteboard.fileURLs(
+                   from: draggingInfo.draggingPasteboard
+               ).isEmpty {
                 return []
             }
             let item = proposedIndexPath.pointee.item
@@ -298,7 +310,9 @@ struct ArchiveCollectionBrowser: NSViewRepresentable {
                     == model.archive?.url.standardizedFileURL.path else {
                 return false
             }
-            guard let payload = model.activeInternalDrag else { return false }
+            guard let payload = ArchiveDragPasteboard.payload(
+                from: draggingInfo.draggingPasteboard
+            ) ?? model.activeInternalDrag else { return false }
             let destinationPath: String
             if dropOperation == .on,
                entries.indices.contains(indexPath.item),
@@ -306,6 +320,19 @@ struct ArchiveCollectionBrowser: NSViewRepresentable {
                 destinationPath = entries[indexPath.item].path
             } else {
                 destinationPath = model.currentPath
+            }
+            if payload.archivePath != archive.url.standardizedFileURL.path {
+                let urls = ArchiveDragPasteboard.fileURLs(
+                    from: draggingInfo.draggingPasteboard
+                )
+                guard !urls.isEmpty else { return false }
+                OneZipDiagnostics.log(
+                    "drag",
+                    "collection cross-archive acceptDrop count=\(urls.count)"
+                )
+                model.handleExternalDrop(urls, to: destinationPath)
+                didAcceptDrop = true
+                return true
             }
             model.transferArchiveEntries(
                 payload.entryPaths,
