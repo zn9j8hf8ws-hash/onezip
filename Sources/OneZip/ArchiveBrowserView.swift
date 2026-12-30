@@ -18,17 +18,20 @@ struct ArchiveBrowserView: NSViewRepresentable {
         browser.isTitled = false
         browser.maxVisibleColumns = 1
         browser.backgroundColor = .clear
-        browser.rowHeight = 28
-        browser.setDefaultColumnWidth(210)
-        browser.minColumnWidth = 150
+        browser.rowHeight = 32
+        browser.setDefaultColumnWidth(180)
+        browser.minColumnWidth = 130
         browser.hasHorizontalScroller = true
-        browser.columnResizingType = .userColumnResizing
+        browser.columnResizingType = .autoColumnResizing
         browser.pathSeparator = "/"
         browser.setDraggingSourceOperationMask(.copy, forLocal: false)
         browser.setDraggingSourceOperationMask([.copy, .move], forLocal: true)
         browser.registerForDraggedTypes([ArchiveDragPasteboard.type])
         browser.onDoubleClick = { [weak coordinator = context.coordinator] item in
             coordinator?.open(item)
+        }
+        browser.onRenameRequest = { [weak coordinator = context.coordinator] item, point in
+            coordinator?.beginRename(item, at: point)
         }
         browser.onDragEnded = { [weak coordinator = context.coordinator] operation in
             coordinator?.dragEnded(operation)
@@ -39,7 +42,11 @@ struct ArchiveBrowserView: NSViewRepresentable {
         browser.rowCountProvider = { [weak coordinator = context.coordinator] browser, column in
             coordinator?.rowCount(in: browser, column: column) ?? 0
         }
+        browser.nodeSelectedProvider = { [weak coordinator = context.coordinator] node in
+            coordinator?.isSelected(node) ?? false
+        }
         context.coordinator.browser = browser
+        context.coordinator.installScrollObserver(browser)
         browser.loadColumnZero()
 
         let container = NSView()
@@ -70,10 +77,64 @@ struct ArchiveBrowserView: NSViewRepresentable {
         private var isApplyingSelection = false
         private var lastAppliedPath = ""
         private var lastAppliedSelection: Set<String> = []
+        private var lastScrollToken = UUID()
+        private var scrollObserver: NSObjectProtocol?
+
+        func installScrollObserver(_ browser: NSBrowser) {
+            guard let scroll = Self.firstScrollView(in: browser) else { return }
+            let clip = scroll.contentView
+            clip.postsBoundsChangedNotifications = true
+            scrollObserver = NotificationCenter.default.addObserver(
+                forName: NSView.boundsDidChangeNotification,
+                object: clip,
+                queue: .main
+            ) { [weak self, weak clip, weak browser] _ in
+                MainActor.assumeIsolated {
+                    guard let self, let clip, let browser,
+                          let model = self.model,
+                          self.lastScrollToken == model.scrollRequestToken else { return }
+                    // 分栏视图保存主列表列（最后可见列）的滚动位置
+                    model.currentScrollPoint = clip.bounds.origin
+                    _ = browser
+                }
+            }
+        }
+
+        private static func firstScrollView(in view: NSView) -> NSScrollView? {
+            if let scroll = view as? NSScrollView { return scroll }
+            for sub in view.subviews {
+                if let found = firstScrollView(in: sub) { return found }
+            }
+            return nil
+        }
+
+        private func scrollToSelectionIfNeeded(_ model: AppModel) {
+            guard let browser, lastScrollToken != model.scrollRequestToken else { return }
+            lastScrollToken = model.scrollRequestToken
+            guard let scroll = Self.firstScrollView(in: browser) else { return }
+            let clip = scroll.contentView
+            if model.restoredScrollPoint != .zero {
+                let maxY = max(0, scroll.documentView?.frame.height ?? 0 - clip.bounds.height)
+                let target = NSPoint(x: 0, y: min(max(model.restoredScrollPoint.y, 0), maxY))
+                clip.scroll(to: target)
+                scroll.reflectScrolledClipView(clip)
+                model.currentScrollPoint = target
+            }
+        }
 
         init(model: AppModel) {
             self.model = model
             self.contextMenuController = ArchiveContextMenuController(model: model)
+        }
+
+        fileprivate func isSelected(_ node: BrowserNode) -> Bool {
+            model?.selection.contains(node.entry.id) ?? false
+        }
+
+        fileprivate func beginRename(_ node: BrowserNode, at screenPoint: NSPoint) {
+            guard let model, model.canEditCurrentArchive, !model.isBusy else { return }
+            model.selection = [node.entry.id]
+            model.beginInlineRename(node.entry, at: screenPoint)
         }
 
         func update(model: AppModel) {
@@ -153,6 +214,7 @@ struct ArchiveBrowserView: NSViewRepresentable {
                 lastAppliedSelection = requestedSelection
                 isApplyingSelection = false
             }
+            scrollToSelectionIfNeeded(model)
         }
 
         func browser(
@@ -202,10 +264,13 @@ struct ArchiveBrowserView: NSViewRepresentable {
             browserCell.isLeaf = !item.isDirectory
             let image: NSImage
             if item.isDirectory {
+                let config = NSImage.SymbolConfiguration(
+                    paletteColors: [NSColor(calibratedRed: 0.27, green: 0.61, blue: 0.98, alpha: 1)]
+                )
                 image = NSImage(
                     systemSymbolName: "folder.fill",
                     accessibilityDescription: "文件夹"
-                ) ?? FileIconCache.icon(for: "")
+                )?.withSymbolConfiguration(config) ?? FileIconCache.icon(for: "")
                 browserCell.image = image
             } else {
                 browserCell.image = FileIconCache.constrainedIcon(
@@ -220,7 +285,7 @@ struct ArchiveBrowserView: NSViewRepresentable {
             heightOfRow row: Int,
             inColumn columnIndex: Int
         ) -> CGFloat {
-            28
+            32
         }
 
         func browser(
@@ -425,7 +490,7 @@ struct ArchiveBrowserView: NSViewRepresentable {
             let hasChildren = !children[model.currentPath, default: []].isEmpty
             let desiredColumns = max(
                 1,
-                min(3, depth + (hasChildren ? 1 : 0))
+                min(4, depth + (hasChildren ? 1 : 0))
             )
             browser.maxVisibleColumns = desiredColumns
             DispatchQueue.main.async { [weak browser] in
@@ -456,6 +521,10 @@ private final class BrowserNode: NSObject {
 
 private final class ArchiveNativeBrowser: NSBrowser, NSDraggingSource {
     var onDoubleClick: ((BrowserNode) -> Void)?
+    var onRenameRequest: ((BrowserNode, NSPoint) -> Void)?
+    var nodeSelectedProvider: ((BrowserNode) -> Bool)?
+    private var pendingRenameNode: BrowserNode?
+    private var pendingRenamePoint = NSPoint.zero
     var onDragEnded: ((NSDragOperation) -> Void)?
     var onContextMenu: ((BrowserNode?) -> NSMenu?)?
     var rowCountProvider: ((NSBrowser, Int) -> Int)?
@@ -463,11 +532,50 @@ private final class ArchiveNativeBrowser: NSBrowser, NSDraggingSource {
     private var initialSelection: Set<IndexPath> = []
     private let rubberBandView = BrowserRubberBandView()
 
+    private var pendingRenameWorkItem: DispatchWorkItem?
+
+    private func cancelPendingRename() {
+        pendingRenameWorkItem?.cancel()
+        pendingRenameWorkItem = nil
+        pendingRenameNode = nil
+    }
+
+    private func scheduleRenameIfNeeded() {
+        guard let node = pendingRenameNode else { return }
+        let point = pendingRenamePoint
+        pendingRenameWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.pendingRenameNode === node else { return }
+            self.pendingRenameNode = nil
+            self.pendingRenameWorkItem = nil
+            self.onRenameRequest?(node, point)
+        }
+        pendingRenameWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.28, execute: work)
+    }
+
     override func mouseDown(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
         if event.clickCount == 2, let node = node(at: point) {
+            cancelPendingRename()
             onDoubleClick?(node)
             return
+        }
+        if let node = node(at: point) {
+            if event.clickCount == 1,
+               nodeSelectedProvider?(node) == true,
+               event.modifierFlags.intersection([.command, .shift, .option, .control]).isEmpty,
+               let window = event.window {
+                pendingRenameNode = node
+                pendingRenamePoint = window.convertPoint(toScreen: event.locationInWindow)
+            } else {
+                pendingRenameNode = nil
+            }
+            super.mouseDown(with: event)
+            scheduleRenameIfNeeded()
+            return
+        } else {
+            cancelPendingRename()
         }
         guard node(at: point) == nil else {
             super.mouseDown(with: event)
@@ -586,9 +694,9 @@ private final class BrowserRubberBandView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         guard !bounds.isEmpty else { return }
-        NSColor.controlAccentColor.withAlphaComponent(0.12).setFill()
+        OneZipTheme.nsAccent.withAlphaComponent(0.12).setFill()
         bounds.fill()
-        NSColor.controlAccentColor.withAlphaComponent(0.8).setStroke()
+        OneZipTheme.nsAccent.withAlphaComponent(0.8).setStroke()
         let path = NSBezierPath(rect: bounds.insetBy(dx: 0.5, dy: 0.5))
         path.lineWidth = 1
         path.stroke()

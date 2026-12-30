@@ -11,6 +11,8 @@ public struct ArchiveEntry: Identifiable, Hashable, Sendable {
     public let isEncrypted: Bool
     public let isSymbolicLink: Bool
     public let linkTarget: String?
+    /// 归档内实际打包字节（`7zz` 的 Packed Size）。对 TAR 稀疏文件，它远小于逻辑大小 size。
+    public let packedSize: Int64?
 
     public var id: String { path }
 
@@ -47,7 +49,8 @@ public struct ArchiveEntry: Identifiable, Hashable, Sendable {
         modified: Date?,
         isEncrypted: Bool,
         isSymbolicLink: Bool = false,
-        linkTarget: String? = nil
+        linkTarget: String? = nil,
+        packedSize: Int64? = nil
     ) {
         let trimmed = path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         self.path = trimmed
@@ -60,6 +63,7 @@ public struct ArchiveEntry: Identifiable, Hashable, Sendable {
         self.isEncrypted = isEncrypted
         self.isSymbolicLink = isSymbolicLink
         self.linkTarget = linkTarget
+        self.packedSize = packedSize
     }
 }
 
@@ -109,15 +113,25 @@ public enum ArchiveNameSanitizer {
     }
 }
 
+public extension Int64 {
+    /// 字节大小累加防溢出：超过 Int64 上限时封顶，避免恶意超大头部声明把统计直接算崩。
+    func saturatedAdding(_ other: Int64) -> Int64 {
+        let (sum, overflow) = addingReportingOverflow(other)
+        return overflow ? (other >= 0 ? Int64.max : Int64.min) : sum
+    }
+}
+
 public struct ArchiveContents: Sendable {
     public let url: URL
     public let entries: [ArchiveEntry]
     public let formatName: String
     public let legacyEncoding: String?
+    public let comment: String?
+    public let isRecovered: Bool
 
     public var totalSize: Int64 {
         entries.reduce(0) { partial, entry in
-            partial + (entry.isDirectory ? 0 : entry.size)
+            partial.saturatedAdding(entry.isDirectory ? 0 : entry.size)
         }
     }
 
@@ -133,12 +147,27 @@ public struct ArchiveContents: Sendable {
         url: URL,
         entries: [ArchiveEntry],
         formatName: String,
-        legacyEncoding: String? = nil
+        legacyEncoding: String? = nil,
+        comment: String? = nil,
+        isRecovered: Bool = false
     ) {
         self.url = url
         self.entries = entries
         self.formatName = formatName
         self.legacyEncoding = legacyEncoding
+        self.comment = comment
+        self.isRecovered = isRecovered
+    }
+
+    public func withComment(_ comment: String?) -> ArchiveContents {
+        ArchiveContents(
+            url: url,
+            entries: entries,
+            formatName: formatName,
+            legacyEncoding: legacyEncoding,
+            comment: comment ?? self.comment,
+            isRecovered: isRecovered
+        )
     }
 }
 
@@ -164,37 +193,37 @@ public enum ArchiveError: LocalizedError, Equatable {
     public var errorDescription: String? {
         switch self {
         case .toolMissing:
-            return "找不到内置的 7zz 解压引擎。"
+            return L("找不到内置的 7zz 解压引擎。")
         case .passwordRequired:
-            return "此压缩包需要密码。"
+            return L("此压缩包需要密码。")
         case .wrongPassword:
-            return "密码错误，请重新输入。"
+            return L("密码错误，请重新输入。")
         case .unsupportedFormat:
-            return "不支持或无法识别此压缩包格式。"
+            return L("不支持或无法识别此压缩包格式。")
         case .unsupportedMethod:
-            return "此压缩包使用了当前引擎不支持的压缩方法。"
+            return L("此压缩包使用了当前引擎不支持的压缩方法。")
         case .fileNotFound:
-            return "文件或压缩包不存在。"
+            return L("文件或压缩包不存在。")
         case .permissionDenied:
-            return "没有读取文件或压缩包的权限。"
+            return L("没有读取文件或压缩包的权限。")
         case .destinationNotWritable:
-            return "目标文件夹不可写。"
+            return L("目标文件夹不可写。")
         case .unsafeSymbolicLink:
-            return "压缩包包含指向外部的符号链接，OneZip 已停止操作。"
+            return L("压缩包包含指向外部的符号链接，OneZip 已停止操作。")
         case .diskFull:
-            return "磁盘空间不足。"
+            return L("磁盘空间不足。")
         case .archiveCorrupted:
-            return "压缩包已损坏或内容不完整。"
+            return L("压缩包已损坏或内容不完整。")
         case .listingIncomplete(let detail):
-            return "无法完整读取压缩包目录。\(detail)"
+            return LF("无法完整读取压缩包目录。%@", detail)
         case .archiveChanged(let detail):
             return detail
         case .dragRejected:
-            return "拖拽目标不接受这些文件。"
+            return L("拖拽目标不接受这些文件。")
         case .invalidDestination:
-            return "解压目标位置无效。"
+            return L("解压目标位置无效。")
         case .cancelled:
-            return "操作已取消。"
+            return L("操作已取消。")
         case .failed(let message):
             return message
         }
@@ -218,6 +247,10 @@ public struct ExtractionRequest: Sendable {
     public let excludedPaths: [String]
     public let legacyEncoding: String?
     public let password: String?
+    /// 原生并行解压使用的 CPU 线程上限；0 表示按可用核心自动决定。
+    public let concurrency: Int
+    /// 是否允许 ZIP 走原生并行解压路线（关闭后回退 7zz）。
+    public let parallelZIP: Bool
 
     public init(
         archiveURL: URL,
@@ -225,7 +258,9 @@ public struct ExtractionRequest: Sendable {
         selectedPaths: [String] = [],
         excludedPaths: [String] = [],
         legacyEncoding: String? = nil,
-        password: String? = nil
+        password: String? = nil,
+        concurrency: Int = 0,
+        parallelZIP: Bool = true
     ) {
         self.archiveURL = archiveURL
         self.destinationURL = destinationURL
@@ -233,19 +268,27 @@ public struct ExtractionRequest: Sendable {
         self.excludedPaths = excludedPaths
         self.legacyEncoding = legacyEncoding
         self.password = password
+        self.concurrency = concurrency
+        self.parallelZIP = parallelZIP
     }
 }
 
-public enum ArchiveFormat: String, CaseIterable, Sendable {
+public enum ArchiveFormat: String, CaseIterable, Codable, Sendable {
     case zip
     case sevenZip = "7z"
     case tar
+    case tarGz = "tar.gz"
+    case tarBz2 = "tar.bz2"
+    case tarXz = "tar.xz"
 
     public var title: String {
         switch self {
         case .zip: return "ZIP"
         case .sevenZip: return "7Z"
         case .tar: return "TAR"
+        case .tarGz: return "TAR.GZ"
+        case .tarBz2: return "TAR.BZ2"
+        case .tarXz: return "TAR.XZ"
         }
     }
 
@@ -253,15 +296,36 @@ public enum ArchiveFormat: String, CaseIterable, Sendable {
         rawValue
     }
 
+    /// TAR 家族仅打包，不支持加密、分卷和压缩强度控制。
+    public var isTarFamily: Bool {
+        self == .tar || self == .tarGz || self == .tarBz2 || self == .tarXz
+    }
+
+    public var supportsEncryption: Bool {
+        self == .zip || self == .sevenZip
+    }
+
+    public var supportsSplitVolumes: Bool {
+        self == .zip || self == .sevenZip
+    }
+
+    public var supportsCompressionLevel: Bool {
+        self != .tar
+    }
+
     public static let archiveExtensions: Set<String> = [
         "zip", "zipx", "7z", "rar", "cbr", "tar", "tgz", "tbz", "tbz2",
         "txz", "gz", "gzip", "bz2", "bzip2", "xz", "lzma", "lz", "jar",
         "apk", "cab", "cpio", "arj", "lha", "lzh", "xar", "rpm", "msi",
-        "pkg", "exe", "swf", "001"
+        "pkg", "exe", "swf", "001",
+        "war", "itz", "iso", "dmg", "wim", "swm", "esd",
+        "lz4", "zst", "tzst", "z01", "z02", "z03", "z04", "z05", "z06", "z07", "z08", "z09",
+        "r00", "r01", "cbz", "cbt", "cb7", "ear", "epub", "xpi", "nupkg", "whl", "ipa",
+        "vsix", "appx", "odt", "ods", "odp", "tar.zst", "tzstd"
     ]
 }
 
-public enum CompressionLevel: Int, CaseIterable, Sendable {
+public enum CompressionLevel: Int, CaseIterable, Codable, Sendable {
     case store = 0
     case fast = 1
     case normal = 5
@@ -277,6 +341,14 @@ public struct PackagingRequest: Sendable {
     public let splitVolumeSize: Int64?
     public let filterAuxiliaryFiles: Bool
     public let windowsFriendlyNames: Bool
+    /// 用户额外排除规则（完整名称、后缀或通配符）。
+    public let excludePatterns: [String]
+    /// Windows 兼容性逐项处理：路径 -> fix / skip / keep。
+    public let windowsNameActions: [String: String]
+    public let archiveComment: String?
+    public let skipLowYieldCompression: Bool
+    public let reduceHighLevelMemory: Bool
+    public let sourceSnapshots: [PackagingSourceSnapshot]
 
     public init(
         sources: [URL],
@@ -286,7 +358,13 @@ public struct PackagingRequest: Sendable {
         compressionLevel: CompressionLevel = .normal,
         splitVolumeSize: Int64? = nil,
         filterAuxiliaryFiles: Bool = false,
-        windowsFriendlyNames: Bool = false
+        windowsFriendlyNames: Bool = false,
+        excludePatterns: [String] = [],
+        windowsNameActions: [String: String] = [:],
+        archiveComment: String? = nil,
+        skipLowYieldCompression: Bool = false,
+        reduceHighLevelMemory: Bool = true,
+        sourceSnapshots: [PackagingSourceSnapshot] = []
     ) {
         self.sources = sources
         self.destinationURL = destinationURL
@@ -296,5 +374,30 @@ public struct PackagingRequest: Sendable {
         self.splitVolumeSize = splitVolumeSize
         self.filterAuxiliaryFiles = filterAuxiliaryFiles
         self.windowsFriendlyNames = windowsFriendlyNames
+        self.excludePatterns = excludePatterns
+        self.windowsNameActions = windowsNameActions
+        self.archiveComment = archiveComment
+        self.skipLowYieldCompression = skipLowYieldCompression
+        self.reduceHighLevelMemory = reduceHighLevelMemory
+        self.sourceSnapshots = sourceSnapshots
+    }
+
+    func withDestination(_ url: URL) -> PackagingRequest {
+        PackagingRequest(
+            sources: sources,
+            destinationURL: url,
+            format: format,
+            password: password,
+            compressionLevel: compressionLevel,
+            splitVolumeSize: splitVolumeSize,
+            filterAuxiliaryFiles: filterAuxiliaryFiles,
+            windowsFriendlyNames: windowsFriendlyNames,
+            excludePatterns: excludePatterns,
+            windowsNameActions: windowsNameActions,
+            archiveComment: archiveComment,
+            skipLowYieldCompression: skipLowYieldCompression,
+            reduceHighLevelMemory: reduceHighLevelMemory,
+            sourceSnapshots: sourceSnapshots
+        )
     }
 }

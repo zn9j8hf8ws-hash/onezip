@@ -1,21 +1,38 @@
-import CoreFoundation
 import Foundation
 
-struct ZIPDirectoryEntry {
-    let name: String
-    let isDirectory: Bool
-    let compressedSize: Int64
-    let uncompressedSize: Int64
+/// ZIP 中央目录的只读解析（Quick Look 预览与一致性检查共用，避免两份解析器漂移）。
+public struct ZIPDirectoryEntry: Codable, Sendable {
+    public let name: String
+    public let isDirectory: Bool
+    public let compressedSize: Int64
+    public let uncompressedSize: Int64
+    public let isEncrypted: Bool?
+
+    public init(
+        name: String,
+        isDirectory: Bool,
+        compressedSize: Int64,
+        uncompressedSize: Int64,
+        isEncrypted: Bool?
+    ) {
+        self.name = name
+        self.isDirectory = isDirectory
+        self.compressedSize = compressedSize
+        self.uncompressedSize = uncompressedSize
+        self.isEncrypted = isEncrypted
+    }
 }
 
-enum ZIPDirectoryReader {
-    static func read(url: URL) throws -> [ZIPDirectoryEntry] {
+public enum ZIPDirectoryReader {
+    public static func read(url: URL) throws -> [ZIPDirectoryEntry] {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
 
-        let fileSize = try handle.seekToEnd()
+        let fileSize64 = try handle.seekToEnd()
+        guard fileSize64 <= UInt64(Int64.max) else { throw ZIPError.invalidArchive }
+        let fileSize = Int64(fileSize64)
         let tailLength = min(fileSize, 65_557)
-        try handle.seek(toOffset: fileSize - tailLength)
+        try handle.seek(toOffset: UInt64(fileSize - tailLength))
         let tail = try handle.read(upToCount: Int(tailLength)) ?? Data()
         guard let eocdOffset = lastSignature(
             Data([0x50, 0x4B, 0x05, 0x06]),
@@ -33,7 +50,8 @@ enum ZIPDirectoryReader {
             || centralDirectoryOffset == 0xFFFF_FFFF {
             let zip64 = try readZip64EndRecord(
                 handle: handle,
-                eocdAbsoluteOffset: Int64(fileSize - tailLength) + Int64(eocdOffset)
+                eocdAbsoluteOffset: fileSize - tailLength + Int64(eocdOffset),
+                fileSize: fileSize
             )
             totalEntries = zip64.entries
             centralDirectorySize = zip64.directorySize
@@ -43,7 +61,8 @@ enum ZIPDirectoryReader {
         guard centralDirectorySize >= 0,
               centralDirectorySize <= 128 * 1024 * 1024,
               centralDirectoryOffset >= 0,
-              centralDirectoryOffset + centralDirectorySize <= fileSize else {
+              centralDirectoryOffset <= fileSize,
+              centralDirectorySize <= fileSize - centralDirectoryOffset else {
             throw ZIPError.invalidArchive
         }
 
@@ -54,7 +73,8 @@ enum ZIPDirectoryReader {
 
     private static func readZip64EndRecord(
         handle: FileHandle,
-        eocdAbsoluteOffset: Int64
+        eocdAbsoluteOffset: Int64,
+        fileSize: Int64
     ) throws -> (entries: Int, directorySize: Int64, directoryOffset: Int64) {
         let locatorOffset = eocdAbsoluteOffset - 20
         guard locatorOffset >= 0 else { throw ZIPError.invalidArchive }
@@ -64,15 +84,27 @@ enum ZIPDirectoryReader {
             throw ZIPError.invalidArchive
         }
         let recordOffset = readUInt64(locator, at: 8)
+        guard recordOffset <= UInt64(Int64.max),
+              Int64(recordOffset) <= fileSize - 56 else {
+            throw ZIPError.invalidArchive
+        }
         try handle.seek(toOffset: recordOffset)
         let record = try handle.read(upToCount: 56) ?? Data()
         guard readUInt32(record, at: 0) == 0x0606_4B50 else {
             throw ZIPError.invalidArchive
         }
+        let entriesValue = readUInt64(record, at: 32)
+        let sizeValue = readUInt64(record, at: 40)
+        let offsetValue = readUInt64(record, at: 48)
+        guard entriesValue <= UInt64(Int.max),
+              sizeValue <= UInt64(Int64.max),
+              offsetValue <= UInt64(Int64.max) else {
+            throw ZIPError.invalidArchive
+        }
         return (
-            entries: Int(readUInt64(record, at: 32)),
-            directorySize: Int64(readUInt64(record, at: 40)),
-            directoryOffset: Int64(readUInt64(record, at: 48))
+            entries: Int(entriesValue),
+            directorySize: Int64(sizeValue),
+            directoryOffset: Int64(offsetValue)
         )
     }
 
@@ -82,10 +114,8 @@ enum ZIPDirectoryReader {
     ) throws -> [ZIPDirectoryEntry] {
         var entries: [ZIPDirectoryEntry] = []
         var offset = 0
-        while offset + 46 <= data.count, entries.count < expectedEntries {
-            guard readUInt32(data, at: offset) == 0x0201_4B50 else {
-                throw ZIPError.invalidArchive
-            }
+        // 不按 EOCD 声明条数提前截断：读到非中央目录记录为止，避免 EOCD 条数偏小漏读或偏大报错。
+        while offset + 46 <= data.count, readUInt32(data, at: offset) == 0x0201_4B50 {
             let flags = readUInt16(data, at: offset + 8)
             var compressedSize = Int64(readUInt32(data, at: offset + 20))
             var uncompressedSize = Int64(readUInt32(data, at: offset + 24))
@@ -102,13 +132,19 @@ enum ZIPDirectoryReader {
             let nameData = data.subdata(in: nameStart..<extraStart)
             let name = decodeName(nameData, isUTF8: flags & 0x0800 != 0)
 
-            if compressedSize == 0xFFFF_FFFF || uncompressedSize == 0xFFFF_FFFF {
+            let needsUncompressed = uncompressedSize == 0xFFFF_FFFF
+            let needsCompressed = compressedSize == 0xFFFF_FFFF
+            if needsUncompressed || needsCompressed {
                 let extra = data.subdata(in: extraStart..<(extraStart + extraLength))
-                let zip64Values = parseZip64Extra(extra)
-                if uncompressedSize == 0xFFFF_FFFF, let value = zip64Values.uncompressed {
+                let zip64Values = try parseZip64Extra(
+                    extra,
+                    needsUncompressed: needsUncompressed,
+                    needsCompressed: needsCompressed
+                )
+                if needsUncompressed, let value = zip64Values.uncompressed {
                     uncompressedSize = value
                 }
-                if compressedSize == 0xFFFF_FFFF, let value = zip64Values.compressed {
+                if needsCompressed, let value = zip64Values.compressed {
                     compressedSize = value
                 }
             }
@@ -118,10 +154,16 @@ enum ZIPDirectoryReader {
                     name: name,
                     isDirectory: name.hasSuffix("/"),
                     compressedSize: compressedSize,
-                    uncompressedSize: uncompressedSize
+                    uncompressedSize: uncompressedSize,
+                    isEncrypted: (flags & 1) != 0
                 )
             )
             offset = nextOffset
+        }
+        // 若中央目录区没读完就遇到非中央目录数据（非数字签名记录）且条数也与 EOCD 不符，视为损坏拒绝。
+        if entries.count != expectedEntries, offset + 46 <= data.count,
+           readUInt32(data, at: offset) != 0x0505_4B50 {
+            throw ZIPError.invalidArchive
         }
         return entries
     }
@@ -154,8 +196,10 @@ enum ZIPDirectoryReader {
     }
 
     private static func parseZip64Extra(
-        _ data: Data
-    ) -> (uncompressed: Int64?, compressed: Int64?) {
+        _ data: Data,
+        needsUncompressed: Bool,
+        needsCompressed: Bool
+    ) throws -> (uncompressed: Int64?, compressed: Int64?) {
         var offset = 0
         while offset + 4 <= data.count {
             let identifier = readUInt16(data, at: offset)
@@ -163,15 +207,22 @@ enum ZIPDirectoryReader {
             let valueStart = offset + 4
             guard valueStart + length <= data.count else { break }
             if identifier == 0x0001 {
+                let end = valueStart + length
                 var valueOffset = valueStart
                 var uncompressed: Int64?
                 var compressed: Int64?
-                if valueOffset + 8 <= valueStart + length {
-                    uncompressed = Int64(readUInt64(data, at: valueOffset))
+                if needsUncompressed {
+                    guard valueOffset + 8 <= end else { return (nil, nil) }
+                    let raw = readUInt64(data, at: valueOffset)
+                    guard raw <= UInt64(Int64.max) else { throw ZIPError.invalidArchive }
+                    uncompressed = Int64(raw)
                     valueOffset += 8
                 }
-                if valueOffset + 8 <= valueStart + length {
-                    compressed = Int64(readUInt64(data, at: valueOffset))
+                if needsCompressed {
+                    guard valueOffset + 8 <= end else { return (nil, nil) }
+                    let raw = readUInt64(data, at: valueOffset)
+                    guard raw <= UInt64(Int64.max) else { throw ZIPError.invalidArchive }
+                    compressed = Int64(raw)
                 }
                 return (uncompressed, compressed)
             }
@@ -213,7 +264,7 @@ enum ZIPDirectoryReader {
         }
     }
 
-    enum ZIPError: Error {
+    public enum ZIPError: Error {
         case invalidArchive
     }
 }

@@ -9,7 +9,8 @@ final class OneZipNotifier {
     func requestAuthorization(
         completion: ((Bool) -> Void)? = nil
     ) {
-        guard UserDefaults.standard.object(forKey: "notifyAfterOperation") as? Bool ?? true else {
+        guard UserDefaults.standard.object(forKey: "notifyAfterOperation") as? Bool ?? true,
+              Bundle.main.bundleIdentifier != nil else {
             completion?(false)
             return
         }
@@ -23,7 +24,8 @@ final class OneZipNotifier {
     }
 
     func operationCompleted(title: String, message: String) {
-        guard UserDefaults.standard.object(forKey: "notifyAfterOperation") as? Bool ?? true else {
+        guard UserDefaults.standard.object(forKey: "notifyAfterOperation") as? Bool ?? true,
+              Bundle.main.bundleIdentifier != nil else {
             return
         }
         let content = UNMutableNotificationContent()

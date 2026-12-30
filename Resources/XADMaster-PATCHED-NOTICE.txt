@@ -1,0 +1,24 @@
+XADMaster (unar/lsar) universal build notice
+==========================================
+Source: https://github.com/MacPaw/XADMaster (master branch, downloaded 2026-12-29)
+Dependency: https://github.com/MacPaw/universal-detector (master branch, downloaded 2026-12-29)
+Version: 1.10.7
+License: see XADMaster-License.txt
+Build environment: Xcode xcodebuild, macOS SDK, Release configuration
+Architectures: arm64 + x86_64
+
+Build commands (source checkout parent folder must contain `UniversalDetector`):
+  xcodebuild -project XADMaster.xcodeproj -scheme unar \
+    -configuration Release -derivedDataPath /tmp/xadbuild \
+    ARCHS="x86_64 arm64" ONLY_ACTIVE_ARCH=NO \
+    MACOSX_DEPLOYMENT_TARGET=14.0 CODE_SIGNING_ALLOWED=NO \
+    CODE_SIGN_IDENTITY="" build
+  xcodebuild -project XADMaster.xcodeproj -scheme lsar \
+    -configuration Release -derivedDataPath /tmp/xadbuild \
+    ARCHS="x86_64 arm64" ONLY_ACTIVE_ARCH=NO \
+    MACOSX_DEPLOYMENT_TARGET=14.0 CODE_SIGNING_ALLOWED=NO \
+    CODE_SIGN_IDENTITY="" OTHER_LDFLAGS="-lc++" build
+
+Local source changes: none to XADMaster source. For the lsar target only, the
+legacy deployment-target link reference to /usr/lib/libstdc++.6.dylib was removed
+from the Xcode project and replaced with -lc++ so it links on current macOS SDKs.

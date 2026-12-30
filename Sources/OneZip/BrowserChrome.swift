@@ -5,143 +5,224 @@ import UniformTypeIdentifiers
 
 struct BrowserChromeHeader: View {
     @ObservedObject var model: AppModel
-    @Environment(\.oneZipResizing) private var isWindowResizing
+    @EnvironmentObject private var themeAccent: ThemeAccentStore
+    @Environment(\.openSettings) private var openSettings
     @State private var showSearch = false
     @FocusState private var searchFocused: Bool
 
     var body: some View {
-        VStack(spacing: 10) {
-            HStack(spacing: 10) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(model.currentDisplayName)
-                        .font(.system(size: 19, weight: .semibold))
-                        .lineLimit(1)
-                    HStack(spacing: 5) {
-                        if let archive = model.archive {
-                            Text(
-                                model.currentPath.isEmpty
-                                    ? "\(archive.formatName) · \(archive.entries.count) 个条目"
-                                    : "\(archive.url.lastPathComponent) · \(archive.formatName) · \(archive.entries.count) 个条目"
-                            )
-                            if archive.isEncrypted {
-                                Label("已加密", systemImage: "lock.fill")
-                                    .foregroundStyle(.orange)
-                            }
-                        }
-                        if !model.canEditCurrentArchive {
-                            Text("只读")
-                                .foregroundStyle(.orange)
-                        }
-                    }
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                }
-                .layoutPriority(1)
+        VStack(spacing: 0) {
+            toolbarRow
+                .frame(height: 58)
+                .padding(.leading, 92)
+                .padding(.trailing, 12)
 
-                Spacer(minLength: 8)
-
-                HStack(spacing: 5) {
-                    HStack(spacing: 5) {
-                        ForEach(BrowserViewMode.allCases) { mode in
-                            CircleToolButton(
-                                systemImage: mode.systemImage,
-                                title: mode.title,
-                                active: model.viewMode == mode
-                            ) {
-                                model.viewMode = mode
-                            }
-                        }
-                    }
-                    .padding(4)
-                    .background(
-                        isWindowResizing
-                            ? AnyShapeStyle(
-                                Color(nsColor: .controlBackgroundColor)
-                            )
-                            : AnyShapeStyle(.thinMaterial),
-                        in: Capsule()
-                    )
-                    utilityButtons
-                }
-                .layoutPriority(1)
-            }
-            .padding(.leading, 20)
-            .padding(.trailing, 20)
-            .padding(.top, 24)
-
-            BreadcrumbBar(model: model)
-                .padding(.horizontal, 20)
-                .padding(.bottom, 10)
+            BreadcrumbBar(
+                model: model,
+                showSearch: $showSearch,
+                searchFocused: $searchFocused
+            )
+            .frame(height: 44)
+            .padding(.horizontal, 16)
         }
-        .background {
-            ZStack {
-                Rectangle()
-                    .fill(Color(nsColor: .windowBackgroundColor))
+        .background(OneZipTheme.windowBackground)
+        .onChange(of: showSearch) { _, showing in
+            if !showing, !model.searchText.isEmpty {
+                model.searchText = ""
             }
         }
-        .overlay(alignment: .bottom) {
-            Rectangle()
-                .fill(Color.primary.opacity(0.075))
-                .frame(height: 1)
+        .onReceive(NotificationCenter.default.publisher(for: .oneZipFocusSearch)) { _ in
+            showSearch = true
+            DispatchQueue.main.async { searchFocused = true }
         }
-        .frame(height: 132)
     }
 
-    @ViewBuilder
-    private var utilityButtons: some View {
-        HStack(spacing: 5) {
-            CircleToolButton(
-                systemImage: "trash",
-                title: "删除所选项目",
-                disabled: !model.canEditCurrentArchive
-                    || model.selection.isEmpty
-                    || model.isBusy
-            ) {
-                model.deleteSelectedEntries()
-            }
+    private var archiveTitle: String {
+        if model.isDraftArchive { return "待创建压缩包" }
+        return model.archive?.url.lastPathComponent ?? model.currentDisplayName
+    }
 
-            CircleToolButton(
-                systemImage: "plus",
-                title: "添加文件",
-                disabled: !model.canEditCurrentArchive || model.isBusy
-            ) {
-                model.addFilesToCurrentArchive()
-            }
+    private var toolbarRow: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 8) {
+                Text(archiveTitle)
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(OneZipTheme.accentText)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
 
-            CircleToolButton(
-                systemImage: "magnifyingglass",
-                title: "搜索",
-                active: showSearch
-            ) {
-                withAnimation(.easeInOut(duration: 0.18)) {
-                    showSearch.toggle()
+                if model.archive?.isEncrypted == true {
+                    Image(systemName: "lock.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.orange)
+                        .help("已加密")
+                }
+                if model.isDraftArchive {
+                    Text("待创建")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(OneZipTheme.accent)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 2)
+                        .background(OneZipTheme.accent.opacity(0.12), in: Capsule())
+                        .help(model.archiveEditStatusDetail)
+                }
+
+                Button {
+                    model.renameCurrentArchive()
+                } label: {
+                    Image(systemName: "pencil")
+                        .font(.system(size: 15, weight: .regular))
+                        .foregroundStyle(OneZipTheme.disabledText)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(model.archive == nil || model.isDraftArchive || model.isBusy)
+                .opacity((model.archive == nil || model.isDraftArchive || model.isBusy) ? 0.35 : 1)
+                .help("重命名压缩包")
+            }
+            .layoutPriority(1)
+
+            Spacer(minLength: 12)
+
+            HStack(spacing: 2) {
+                ForEach(BrowserViewMode.allCases) { mode in
+                    Button {
+                        model.viewMode = mode
+                    } label: {
+                        Image(systemName: mode.systemImage)
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(
+                                model.viewMode == mode ? Color.white : OneZipTheme.textMuted
+                            )
+                            .frame(width: 32, height: 30)
+                            .background {
+                                if model.viewMode == mode {
+                                    Circle().fill(OneZipTheme.accent)
+                                }
+                            }
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(mode.title)
+                    .accessibilityLabel(mode.title)
                 }
             }
-            .popover(isPresented: $showSearch, arrowEdge: .top) {
-                BrowserSearchField(
-                    text: $model.searchText,
-                    focused: $searchFocused
-                )
-                .frame(width: 260)
-                .padding(12)
-                .onAppear {
-                    searchFocused = true
+            .padding(2)
+            .background(OneZipTheme.windowBackground, in: Capsule())
+            .overlay {
+                Capsule().stroke(OneZipTheme.controlBorder, lineWidth: 1)
+            }
+            .layoutPriority(1)
+
+            HStack(spacing: 10) {
+                if !model.selection.isEmpty {
+                    CircleToolButton(
+                        systemImage: "trash",
+                        title: "删除所选项目",
+                        disabled: !model.canEditCurrentArchive || model.isBusy
+                    ) {
+                        model.deleteSelectedEntries()
+                    }
+
+                    CircleToolButton(
+                        systemImage: "arrow.down.to.line",
+                        title: "解压所选到指定位置…",
+                        disabled: model.isBusy
+                    ) {
+                        model.extractToChosenDirectory(selectionOnly: true)
+                    }
+                }
+
+                CircleToolButton(
+                    systemImage: "magnifyingglass",
+                    title: "搜索",
+                    active: showSearch
+                ) {
+                    toggleSearch()
+                }
+
+                CircleToolButton(
+                    systemImage: "gearshape",
+                    title: "设置"
+                ) {
+                    openSettings()
                 }
             }
+            .layoutPriority(1)
+        }
+    }
 
-            ArchiveMoreMenu(model: model)
+    private func toggleSearch() {
+        if showSearch {
+            showSearch = false
+        } else {
+            showSearch = true
+            DispatchQueue.main.async { searchFocused = true }
         }
     }
 }
 
 private struct BreadcrumbBar: View {
     @ObservedObject var model: AppModel
+    @EnvironmentObject private var themeAccent: ThemeAccentStore
+    @Binding var showSearch: Bool
+    var searchFocused: FocusState<Bool>.Binding
     @State private var dropTargetPath: String?
     @State private var pulsingPath: String?
 
     var body: some View {
-        HStack(spacing: 5) {
+        Group {
+            if showSearch {
+                searchBar
+            } else {
+                navigationBar
+            }
+        }
+        .padding(.horizontal, 18)
+        .frame(height: 44)
+        .background(OneZipTheme.windowBackground, in: Capsule())
+        .overlay {
+            Capsule()
+                .stroke(OneZipTheme.pathBorder, lineWidth: 1)
+        }
+    }
+
+    private var searchBar: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 16, weight: .regular))
+                .foregroundStyle(OneZipTheme.textSecondary)
+            BrowserSearchField(text: $model.searchText, focused: searchFocused)
+                .disabled(model.isIndexing)
+            if model.isIndexing {
+                ProgressView()
+                    .controlSize(.small)
+            }
+            if !model.searchText.isEmpty {
+                Button {
+                    model.searchText = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(OneZipTheme.disabledNavigation)
+                }
+                .buttonStyle(.plain)
+                .help("清除搜索")
+            }
+            Button("取消") {
+                showSearch = false
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 14))
+            .foregroundStyle(OneZipTheme.textSecondary)
+        }
+        .onAppear {
+            DispatchQueue.main.async { searchFocused.wrappedValue = true }
+        }
+    }
+
+    private var navigationBar: some View {
+        HStack(spacing: 8) {
             CompactToolButton(
                 systemImage: "chevron.backward",
                 title: "返回",
@@ -162,57 +243,44 @@ private struct BreadcrumbBar: View {
             }
             parentDropButton
 
-            Rectangle()
-                .fill(.separator.opacity(0.45))
-                .frame(width: 1, height: 18)
-                .padding(.horizontal, 4)
-
             ScrollView(.horizontal) {
-                HStack(spacing: 4) {
+                HStack(spacing: 0) {
                     ForEach(
                         Array(model.breadcrumbSegments.enumerated()),
                         id: \.offset
                     ) { index, item in
                         if index > 0 {
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 9, weight: .semibold))
-                                .foregroundStyle(.tertiary)
+                            Text("›")
+                                .font(.system(size: 14))
+                                .foregroundStyle(Color(hex: 0xA1A1A6))
+                                .padding(.horizontal, 4)
                         }
+                        let isCurrent = index == model.breadcrumbSegments.count - 1
                         Button {
                             model.navigate(to: item.path)
                         } label: {
-                            HStack(spacing: 6) {
-                                Image(
-                                    systemName: index == 0
-                                        ? "archivebox.fill"
-                                        : "folder.fill"
-                                )
-                                .font(.caption)
+                            HStack(spacing: 5) {
+                                Image(systemName: index == 0 ? "archivebox" : "folder")
+                                    .font(.system(size: 13, weight: .regular))
                                 Text(item.title)
+                                    .font(.system(size: 14, weight: isCurrent ? .medium : .regular))
                                     .lineLimit(1)
                             }
-                            .padding(.horizontal, 8)
+                            .foregroundStyle(
+                                isCurrent ? OneZipTheme.textPrimary : OneZipTheme.textMuted
+                            )
+                            .padding(.horizontal, isCurrent ? 12 : 6)
                             .padding(.vertical, 5)
                             .background(
-                                index == model.breadcrumbSegments.count - 1
-                                    ? Color.primary.opacity(0.07)
-                                    : Color.clear,
+                                isCurrent ? OneZipTheme.breadcrumbPill : Color.clear,
                                 in: Capsule()
                             )
                         }
                         .buttonStyle(.plain)
-                        .foregroundStyle(
-                            index == model.breadcrumbSegments.count - 1
-                                ? .primary
-                                : .secondary
-                        )
                         .overlay {
                             if dropTargetPath == item.path {
                                 Capsule()
-                                    .stroke(
-                                        OneZipTheme.accent,
-                                        lineWidth: 2
-                                    )
+                                    .stroke(OneZipTheme.accent, lineWidth: 2)
                             }
                         }
                         .scaleEffect(pulsingPath == item.path ? 1.08 : 1)
@@ -237,21 +305,11 @@ private struct BreadcrumbBar: View {
                         )
                     }
                 }
-                .padding(.horizontal, 3)
+                .padding(.horizontal, 2)
             }
             .scrollIndicators(.hidden)
 
             Spacer(minLength: 0)
-        }
-        .frame(height: 42)
-        .padding(.horizontal, 7)
-        .background(
-            Color(nsColor: .controlBackgroundColor).opacity(0.8),
-            in: Capsule()
-        )
-        .overlay {
-            Capsule()
-                .stroke(.white.opacity(0.34), lineWidth: 1)
         }
     }
 
@@ -404,6 +462,9 @@ private struct ArchiveMoreMenu: View {
             Button("创建压缩包…") {
                 model.beginPackaging()
             }
+            Button("新建待创建压缩包…") {
+                model.beginNewDraftArchive()
+            }
             Button("添加文件到当前压缩包…") {
                 model.addFilesToCurrentArchive()
             }
@@ -486,35 +547,30 @@ private struct ArchiveMoreMenu: View {
 }
 
 private struct CircleToolButton: View {
+    @EnvironmentObject private var themeAccent: ThemeAccentStore
     let systemImage: String
     let title: String
     var active = false
+    var tint: Color?
     var disabled = false
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
             Image(systemName: systemImage)
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(active ? Color.white : Color.primary)
-                .frame(width: 38, height: 38)
+                .font(.system(size: 18, weight: .regular))
+                .foregroundStyle(active ? Color.white : (tint ?? OneZipTheme.textMuted))
+                .frame(width: 36, height: 36)
                 .background {
                     Circle()
-                        .fill(
-                            active
-                                ? OneZipTheme.accent
-                                : Color(nsColor: .controlBackgroundColor)
-                                    .opacity(0.76)
-                        )
+                        .fill(active ? OneZipTheme.accent : OneZipTheme.windowBackground)
                         .overlay {
                             Circle()
-                                .stroke(.white.opacity(0.3), lineWidth: 1)
+                                .stroke(
+                                    active ? Color.clear : OneZipTheme.controlBorder,
+                                    lineWidth: 1
+                                )
                         }
-                        .shadow(
-                            color: .black.opacity(active ? 0.16 : 0.05),
-                            radius: active ? 8 : 3,
-                            y: active ? 4 : 1
-                        )
                 }
         }
         .buttonStyle(.plain)
@@ -533,13 +589,16 @@ private struct CompactToolButton: View {
     var body: some View {
         Button(action: action) {
             Image(systemName: systemImage)
-                .font(.system(size: 12, weight: .semibold))
+                .font(.system(size: 16, weight: .medium))
+                .foregroundStyle(
+                    disabled ? OneZipTheme.disabledNavigation : OneZipTheme.textMuted
+                )
                 .frame(width: 28, height: 28)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .focusEffectDisabled()
         .disabled(disabled)
-        .opacity(disabled ? 0.28 : 0.72)
         .help(title)
     }
 }
@@ -549,24 +608,10 @@ private struct BrowserSearchField: View {
     var focused: FocusState<Bool>.Binding
 
     var body: some View {
-        HStack(spacing: 6) {
-            Image(systemName: "magnifyingglass")
-                .foregroundStyle(.secondary)
-            TextField("搜索压缩包", text: $text)
-                .textFieldStyle(.plain)
-                .focused(focused)
-            if !text.isEmpty {
-                Button {
-                    text = ""
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(.tertiary)
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(.horizontal, 8)
-        .frame(height: 27)
-        .background(.quaternary, in: RoundedRectangle(cornerRadius: 7))
+        TextField("搜索压缩包", text: $text)
+            .textFieldStyle(.plain)
+            .font(.system(size: 14))
+            .foregroundStyle(OneZipTheme.textPrimary)
+            .focused(focused)
     }
 }

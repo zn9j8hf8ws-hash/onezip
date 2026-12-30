@@ -50,9 +50,19 @@ final class PermissionStatusStore: ObservableObject {
         }
     }
 
+    /// 无 bundle 标识时 UserNotifications 框架会断言失败并 abort，返回当前已知状态即可。
+    private static func queryNotificationStatus() async -> UNAuthorizationStatus {
+        guard Bundle.main.bundleIdentifier != nil else {
+            return .notDetermined
+        }
+        return await UNUserNotificationCenter.current().notificationSettings().authorizationStatus
+    }
+
     func refresh() async {
         let extensionState = await Self.queryExtensionState()
-        let settings = await UNUserNotificationCenter.current().notificationSettings()
+        // 非 .app 包（命令行/CI 直接跑二进制）调用 UNUserNotificationCenter.current() 会抛
+        // NSInternalInconsistencyException 直接终止进程，这里先确认 bundle 身份存在再查询。
+        let notificationState = await Self.queryNotificationStatus()
         let legacyNotificationDisabled = UserDefaults.standard
             .object(forKey: "notifyAfterOperation") as? Bool == false
         let optedOut = UserDefaults.standard.bool(
@@ -63,7 +73,7 @@ final class PermissionStatusStore: ObservableObject {
             finderSync: extensionState.finderSync,
             quickLook: extensionState.quickLook,
             thumbnail: extensionState.thumbnail,
-            notification: settings.authorizationStatus,
+            notification: notificationState,
             notificationOptedOut: optedOut
         )
         hasLoaded = true

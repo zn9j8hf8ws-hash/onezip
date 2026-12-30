@@ -14,6 +14,25 @@ settings:
     ONLY_ACTIVE_ARCH: YES
 
 targets:
+  CLibdeflate:
+    type: library.static
+    platform: macOS
+    sources:
+      - path: ../Sources/CLibdeflate/lib
+        excludes:
+          - "**/*.h"
+      - path: ../Sources/CLibdeflate/include
+        headers:
+          public: true
+    settings:
+      base:
+        PRODUCT_NAME: CLibdeflate
+        DEFINES_MODULE: YES
+        MODULEMAP_FILE: $(SRCROOT)/../Sources/CLibdeflate/include/module.modulemap
+        HEADER_SEARCH_PATHS:
+          - $(SRCROOT)/../Sources/CLibdeflate/include
+          - $(SRCROOT)/../Sources/CLibdeflate
+
   OneZipFinderSync:
     type: app-extension
     platform: macOS
@@ -44,6 +63,7 @@ targets:
         SKIP_INSTALL: YES
     dependencies:
       - sdk: QuickLookUI.framework
+      - target: CLibdeflate
 
   OneZipQuickLookThumbnail:
     type: app-extension

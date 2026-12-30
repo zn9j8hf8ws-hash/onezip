@@ -59,6 +59,8 @@ for scheme in OneZipFinderSync OneZipQuickLook OneZipQuickLookThumbnail; do
         -configuration Release \
         -derivedDataPath "$ROOT_DIR/.build/xcode-extensions" \
         -destination "platform=macOS,arch=arm64" \
+        DEPLOYMENT_POSTPROCESSING=YES \
+        STRIP_INSTALLED_PRODUCT=YES \
         CODE_SIGN_STYLE=Automatic \
         DEVELOPMENT_TEAM="$TEAM_ID" \
         -allowProvisioningUpdates \

@@ -31,6 +31,13 @@ struct OneZipAlertOverlay: View {
                     Button(alert.confirmTitle, action: dismiss)
                         .buttonStyle(.borderedProminent)
                         .keyboardShortcut(.defaultAction)
+                    if let secondaryTitle = alert.secondaryTitle,
+                       let secondaryAction = alert.secondaryAction {
+                        Button(secondaryTitle) {
+                            dismiss()
+                            secondaryAction()
+                        }
+                    }
                     Spacer(minLength: 0)
                 }
             }

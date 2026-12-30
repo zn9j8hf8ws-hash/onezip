@@ -10,9 +10,10 @@ final class QuickLookCoordinator: NSResponder, QLPreviewPanelDataSource, QLPrevi
         QLPreviewPanel.shared()?.isVisible == true
     }
 
-    func preview(url: URL) {
+    @discardableResult
+    func preview(url: URL) -> Bool {
         previewURL = url
-        guard let panel = QLPreviewPanel.shared() else { return }
+        guard let panel = QLPreviewPanel.shared() else { return false }
         panel.dataSource = self
         panel.delegate = self
         panel.reloadData()
@@ -32,6 +33,7 @@ final class QuickLookCoordinator: NSResponder, QLPreviewPanelDataSource, QLPrevi
                 panel.center()
             }
         }
+        return true
     }
 
     func close() {

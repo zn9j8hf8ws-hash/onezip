@@ -107,10 +107,12 @@ public enum BatchRenamePlanner {
         var planItems: [BatchRenamePlanItem] = []
 
         for (offset, entry) in roots.enumerated() {
+            let sequence = offset > 0 && rule.startNumber > Int.max - offset
+                ? Int.max : rule.startNumber + offset
             let rawName = transformedName(
                 entry.name,
                 isDirectory: entry.isDirectory,
-                sequence: rule.startNumber + offset,
+                sequence: sequence,
                 rule: rule
             )
             let newName = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -152,12 +154,13 @@ public enum BatchRenamePlanner {
             }
         }
 
-        let counts = Dictionary(grouping: finalPaths, by: { $0 })
+        let counts = Dictionary(grouping: finalPaths, by: { ArchivePathValidator.collisionKey($0) })
             .mapValues(\.count)
-        if let duplicate = counts.first(where: { $0.value > 1 })?.key {
+        if let duplicate = counts.first(where: { $0.value > 1 }) {
+            let sample = finalPaths.first { ArchivePathValidator.collisionKey($0) == duplicate.key } ?? duplicate.key
             return BatchRenamePlan(
                 items: planItems,
-                errorMessage: "重命名后存在重复路径：“\(duplicate)”。"
+                errorMessage: "重命名后存在重复路径：“\(sample)”。"
             )
         }
         if finalPaths.contains(where: {

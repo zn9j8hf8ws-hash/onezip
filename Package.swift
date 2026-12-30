@@ -14,7 +14,16 @@ let package = Package(
     ],
     targets: [
         .target(
+            name: "CLibdeflate",
+            path: "Sources/CLibdeflate",
+            publicHeadersPath: "include",
+            cSettings: [
+                .headerSearchPath("include")
+            ]
+        ),
+        .target(
             name: "OneZipCore",
+            dependencies: ["CLibdeflate"],
             path: "Sources/OneZipCore"
         ),
         .executableTarget(

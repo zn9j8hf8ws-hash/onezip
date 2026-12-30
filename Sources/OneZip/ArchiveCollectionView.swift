@@ -5,7 +5,8 @@ import SwiftUI
 
 struct ArchiveCollectionBrowser: NSViewRepresentable {
     @ObservedObject var model: AppModel
-    @AppStorage("iconColumns") private var iconColumns = 4
+    @EnvironmentObject private var themeAccent: ThemeAccentStore
+    @AppStorage("iconColumns") private var iconColumns = 5
 
     func makeCoordinator() -> Coordinator {
         Coordinator(model: model)
@@ -13,9 +14,9 @@ struct ArchiveCollectionBrowser: NSViewRepresentable {
 
     func makeNSView(context: Context) -> NSScrollView {
         let layout = AdaptiveCollectionFlowLayout(columns: iconColumns)
-        layout.minimumInteritemSpacing = 10
-        layout.minimumLineSpacing = 22
-        layout.sectionInset = NSEdgeInsets(top: 24, left: 24, bottom: 28, right: 24)
+        layout.minimumInteritemSpacing = 8
+        layout.minimumLineSpacing = 20
+        layout.sectionInset = NSEdgeInsets(top: 24, left: 16, bottom: 36, right: 16)
 
         let collectionView = ArchiveCollectionView()
         collectionView.collectionViewLayout = layout
@@ -35,6 +36,9 @@ struct ArchiveCollectionBrowser: NSViewRepresentable {
         collectionView.onDoubleClick = { [weak coordinator = context.coordinator] indexPath in
             coordinator?.open(indexPath)
         }
+        collectionView.onRenameRequest = { [weak coordinator = context.coordinator] indexPath, point in
+            coordinator?.beginRename(indexPath: indexPath, at: point)
+        }
         collectionView.onDragEnded = {
             [weak coordinator = context.coordinator] operation, screenPoint in
             coordinator?.dragEnded(operation, screenPoint: screenPoint)
@@ -48,6 +52,7 @@ struct ArchiveCollectionBrowser: NSViewRepresentable {
         context.coordinator.collectionView = collectionView
         context.coordinator.scrollView = scrollView
         context.coordinator.layout = layout
+        context.coordinator.installScrollObserver(scrollView)
         return scrollView
     }
 
@@ -55,6 +60,7 @@ struct ArchiveCollectionBrowser: NSViewRepresentable {
         context.coordinator.layout?.columns = iconColumns
         context.coordinator.layout?.invalidateLayout()
         context.coordinator.update(model: model)
+        context.coordinator.applyTheme(themeAccent.choice)
     }
 
     @MainActor
@@ -66,14 +72,71 @@ struct ArchiveCollectionBrowser: NSViewRepresentable {
         private var entries: [ArchiveEntry] = []
         private var archive: ArchiveContents?
         private var isApplyingSelection = false
+        private var lastScrollToken = UUID()
+        private var scrollObserver: NSObjectProtocol?
+
+        func installScrollObserver(_ scrollView: NSScrollView) {
+            let clip = scrollView.contentView
+            clip.postsBoundsChangedNotifications = true
+            scrollObserver = NotificationCenter.default.addObserver(
+                forName: NSView.boundsDidChangeNotification,
+                object: clip,
+                queue: .main
+            ) { [weak self, weak clip] _ in
+                MainActor.assumeIsolated {
+                    guard let self, let clip, let model = self.model,
+                          self.lastScrollToken == model.scrollRequestToken else { return }
+                    model.currentScrollPoint = clip.bounds.origin
+                }
+            }
+        }
         private let promiseStore = ArchivePromiseStore()
         private var contextMenuController: ArchiveContextMenuController?
         private var didAcceptDrop = false
         private var pendingJellyPath: String?
+        private var appliedTheme: ThemeAccent?
 
         init(model: AppModel) {
             self.model = model
             self.contextMenuController = ArchiveContextMenuController(model: model)
+        }
+
+        func beginRename(indexPath: IndexPath, at screenPoint: NSPoint) {
+            guard let model, entries.indices.contains(indexPath.item) else { return }
+            let entry = entries[indexPath.item]
+            guard model.canEditCurrentArchive, !model.isBusy else { return }
+            model.selection = [entry.id]
+            model.beginInlineRename(entry, at: screenPoint)
+        }
+
+        private func scrollToSelectionIfNeeded(_ model: AppModel) {
+            guard let collectionView, let scrollView, lastScrollToken != model.scrollRequestToken else { return }
+            lastScrollToken = model.scrollRequestToken
+            let clip = scrollView.contentView
+            let shouldRestorePoint = model.restoredScrollPoint != .zero
+            if shouldRestorePoint {
+                let maxY = max(0, collectionView.frame.height - clip.bounds.height)
+                let target = NSPoint(x: 0, y: min(max(model.restoredScrollPoint.y, 0), maxY))
+                clip.scroll(to: target)
+                scrollView.reflectScrolledClipView(clip)
+                model.currentScrollPoint = target
+            }
+            let indexes = Set(collectionView.selectionIndexPaths)
+            guard !indexes.isEmpty else { return }
+            if model.restoredScrollPoint == .zero {
+                collectionView.scrollToItems(at: indexes, scrollPosition: .centeredVertically)
+            } else if let first = indexes.first,
+                      let attrs = collectionView.layoutAttributesForItem(at: first),
+                      !clip.bounds.intersects(attrs.frame) {
+                collectionView.scrollToItems(at: indexes, scrollPosition: .nearestHorizontalEdge)
+            }
+        }
+
+        func applyTheme(_ theme: ThemeAccent) {
+            guard appliedTheme != theme else { return }
+            appliedTheme = theme
+            collectionView?.reloadData()
+            collectionView?.needsDisplay = true
         }
 
         func update(model: AppModel) {
@@ -107,6 +170,10 @@ struct ArchiveCollectionBrowser: NSViewRepresentable {
                 self?.contextMenu(indexPath: indexPath)
             }
             animatePendingJellyIfNeeded()
+            if lastScrollToken != model.scrollRequestToken {
+                collectionView.layoutSubtreeIfNeeded()
+                scrollToSelectionIfNeeded(model)
+            }
         }
 
         func numberOfSections(in collectionView: NSCollectionView) -> Int {
@@ -386,7 +453,7 @@ private final class AdaptiveCollectionFlowLayout: NSCollectionViewFlowLayout {
                 - sectionInset.right
                 - minimumInteritemSpacing * CGFloat(count - 1)
             let width = max(44, floor(available / CGFloat(count)))
-            itemSize = NSSize(width: width, height: 144)
+            itemSize = NSSize(width: width, height: 150)
         }
         super.prepare()
     }
@@ -398,25 +465,62 @@ private final class AdaptiveCollectionFlowLayout: NSCollectionViewFlowLayout {
 
 private final class ArchiveCollectionView: NSCollectionView {
     var onDoubleClick: ((IndexPath) -> Void)?
+    var onRenameRequest: ((IndexPath, NSPoint) -> Void)?
+    private var pendingRenameIndex: IndexPath?
+    private var pendingRenamePoint = NSPoint.zero
     var onDragEnded: ((NSDragOperation, NSPoint) -> Void)?
     var contextMenuProvider: ((IndexPath?) -> NSMenu?)?
     private var selectionOrigin: NSPoint?
     private var initialSelection: Set<IndexPath> = []
     private let rubberBandView = CollectionRubberBandView()
 
+    private var pendingRenameWorkItem: DispatchWorkItem?
+
+    private func cancelPendingRename() {
+        pendingRenameWorkItem?.cancel()
+        pendingRenameWorkItem = nil
+        pendingRenameIndex = nil
+    }
+
+    private func scheduleRenameIfNeeded() {
+        guard let indexPath = pendingRenameIndex else { return }
+        let point = pendingRenamePoint
+        pendingRenameWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.pendingRenameIndex == indexPath else { return }
+            self.pendingRenameIndex = nil
+            self.pendingRenameWorkItem = nil
+            self.onRenameRequest?(indexPath, point)
+        }
+        pendingRenameWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.28, execute: work)
+    }
+
     override func mouseDown(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
         let indexPath = indexPathForItem(at: point)
         if event.clickCount == 2, let indexPath {
+            cancelPendingRename()
             cancelRubberBandSelection()
             onDoubleClick?(indexPath)
             return
         }
-        guard indexPath == nil else {
+        if let indexPath {
+            if event.clickCount == 1,
+               selectionIndexPaths.contains(indexPath),
+               event.modifierFlags.intersection([.command, .shift, .option, .control]).isEmpty,
+               let window = event.window {
+                pendingRenameIndex = indexPath
+                pendingRenamePoint = window.convertPoint(toScreen: event.locationInWindow)
+            } else {
+                pendingRenameIndex = nil
+            }
             cancelRubberBandSelection()
             super.mouseDown(with: event)
+            scheduleRenameIfNeeded()
             return
         }
+        cancelPendingRename()
 
         window?.makeFirstResponder(self)
         selectionOrigin = point
@@ -491,57 +595,94 @@ private final class ArchiveCollectionView: NSCollectionView {
 private final class ArchiveCollectionItem: NSCollectionViewItem {
     static let identifier = NSUserInterfaceItemIdentifier("ArchiveCollectionItem")
 
+    private let iconContainer = NSView()
     private let iconView = NSImageView()
-    private let nameLabel = NSTextField(labelWithString: "")
+    private let nameLabel = ArchiveNameLabel(labelWithString: "")
     private var thumbnailTask: Task<Void, Never>?
     private var currentEntryID: String?
+    private var currentName = ""
     private var hoverController: ArchiveHoverPreviewController?
+    private var isEditHighlightedFlag = false
 
     override var isSelected: Bool {
         didSet {
-            view.layer?.backgroundColor = isSelected
-                ? NSColor(
-                    calibratedRed: 0.45,
-                    green: 0.18,
-                    blue: 0.96,
-                    alpha: 0.16
-                ).cgColor
-                : NSColor.clear.cgColor
+            updateBackground()
         }
+    }
+
+    private func updateBackground() {
+        view.wantsLayer = true
+        view.layer?.backgroundColor = NSColor.clear.cgColor
+        iconContainer.wantsLayer = true
+        iconContainer.layer?.cornerRadius = 10
+        iconContainer.layer?.cornerCurve = .continuous
+        if isEditHighlightedFlag {
+            iconContainer.layer?.backgroundColor = NSColor.systemGreen.withAlphaComponent(0.16).cgColor
+        } else if isSelected {
+            var selectedColor = OneZipTheme.nsSelectedIconTint
+            view.effectiveAppearance.performAsCurrentDrawingAppearance {
+                selectedColor = selectedColor.usingColorSpace(.deviceRGB) ?? selectedColor
+            }
+            iconContainer.layer?.backgroundColor = selectedColor.cgColor
+        } else {
+            iconContainer.layer?.backgroundColor = NSColor.clear.cgColor
+        }
+        let font = NSFont.systemFont(
+            ofSize: 14,
+            weight: isSelected ? .medium : .regular
+        )
+        nameLabel.font = font
+        nameLabel.textColor = isSelected ? .white : OneZipTheme.nsTextPrimary
+        nameLabel.isSelectedStyle = isSelected
+        nameLabel.displayText = currentName
+        nameLabel.needsDisplay = true
     }
 
     override func loadView() {
         let root = ArchiveCollectionRootView()
         root.wantsLayer = true
-        root.layer?.cornerRadius = 12
+        iconContainer.translatesAutoresizingMaskIntoConstraints = false
+        iconContainer.wantsLayer = true
         iconView.translatesAutoresizingMaskIntoConstraints = false
         iconView.imageScaling = .scaleProportionallyUpOrDown
+        iconView.wantsLayer = true
+        iconView.layer?.cornerRadius = 8
+        iconView.layer?.cornerCurve = .continuous
+        iconView.layer?.masksToBounds = true
         nameLabel.translatesAutoresizingMaskIntoConstraints = false
         nameLabel.alignment = .center
         nameLabel.lineBreakMode = .byTruncatingMiddle
-        nameLabel.maximumNumberOfLines = 2
+        nameLabel.maximumNumberOfLines = 1
+        nameLabel.cell?.truncatesLastVisibleLine = true
         nameLabel.font = .systemFont(ofSize: 14)
-        root.addSubview(iconView)
+        iconContainer.addSubview(iconView)
+        root.addSubview(iconContainer)
         root.addSubview(nameLabel)
-        let preferredWidth = iconView.widthAnchor.constraint(equalToConstant: 104)
-        preferredWidth.priority = .defaultHigh
-        let preferredHeight = iconView.heightAnchor.constraint(
-            equalTo: iconView.widthAnchor,
-            multiplier: 74.0 / 104.0
-        )
-        preferredHeight.priority = .defaultHigh
+        let preferredIconSize = iconContainer.widthAnchor.constraint(equalToConstant: 112)
+        preferredIconSize.priority = .defaultHigh
+        let preferredImageSize = iconView.widthAnchor.constraint(equalToConstant: 100)
+        preferredImageSize.priority = .defaultHigh
         NSLayoutConstraint.activate([
-            iconView.topAnchor.constraint(equalTo: root.topAnchor, constant: 10),
-            iconView.centerXAnchor.constraint(equalTo: root.centerXAnchor),
-            preferredWidth,
-            iconView.widthAnchor.constraint(lessThanOrEqualTo: root.widthAnchor, constant: -12),
-            iconView.widthAnchor.constraint(greaterThanOrEqualToConstant: 36),
-            preferredHeight,
-            iconView.heightAnchor.constraint(lessThanOrEqualToConstant: 74),
-            iconView.heightAnchor.constraint(greaterThanOrEqualToConstant: 26),
-            nameLabel.topAnchor.constraint(equalTo: iconView.bottomAnchor, constant: 9),
-            nameLabel.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 8),
-            nameLabel.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -8)
+            iconContainer.topAnchor.constraint(equalTo: root.topAnchor),
+            iconContainer.centerXAnchor.constraint(equalTo: root.centerXAnchor),
+            preferredIconSize,
+            iconContainer.widthAnchor.constraint(equalTo: iconContainer.heightAnchor),
+            iconContainer.widthAnchor.constraint(lessThanOrEqualToConstant: 112),
+            iconContainer.widthAnchor.constraint(lessThanOrEqualTo: root.widthAnchor, constant: -4),
+            iconContainer.widthAnchor.constraint(greaterThanOrEqualToConstant: 48),
+            iconContainer.heightAnchor.constraint(lessThanOrEqualToConstant: 112),
+            iconView.centerXAnchor.constraint(equalTo: iconContainer.centerXAnchor),
+            iconView.centerYAnchor.constraint(equalTo: iconContainer.centerYAnchor),
+            preferredImageSize,
+            iconView.widthAnchor.constraint(lessThanOrEqualToConstant: 100),
+            iconView.heightAnchor.constraint(lessThanOrEqualToConstant: 100),
+            iconView.widthAnchor.constraint(lessThanOrEqualTo: iconContainer.widthAnchor),
+            iconView.heightAnchor.constraint(lessThanOrEqualTo: iconContainer.heightAnchor),
+            iconView.widthAnchor.constraint(equalTo: iconView.heightAnchor),
+            nameLabel.topAnchor.constraint(equalTo: iconContainer.bottomAnchor, constant: 8),
+            nameLabel.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 4),
+            nameLabel.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -4),
+            nameLabel.heightAnchor.constraint(equalToConstant: 22)
         ])
         root.onMouseEntered = { [weak self] in
             self?.hoverController?.beginHover()
@@ -557,6 +698,7 @@ private final class ArchiveCollectionItem: NSCollectionViewItem {
         thumbnailTask?.cancel()
         thumbnailTask = nil
         currentEntryID = nil
+        currentName = ""
         hoverController?.endHover()
         hoverController = nil
         iconView.image = nil
@@ -571,15 +713,15 @@ private final class ArchiveCollectionItem: NSCollectionViewItem {
             entry: entry,
             anchorView: view
         )
-        nameLabel.stringValue = entry.displayName
-        view.toolTip = entry.displayPath
+        currentName = entry.displayName
+        nameLabel.toolTip = entry.displayName
+        let highlighted = model.isEditHighlighted(entry.path)
+        isEditHighlightedFlag = highlighted
+        updateBackground()
+        view.toolTip = highlighted ? entry.displayPath + "（刚刚新增或替换）" : entry.displayPath
         iconView.contentTintColor = nil
         if entry.isDirectory {
-            iconView.image = NSImage(
-                systemSymbolName: "folder.fill",
-                accessibilityDescription: "文件夹"
-            )
-            iconView.contentTintColor = .controlAccentColor
+            iconView.image = FolderIconRenderer.folderImage
             return
         }
         iconView.image = FileIconCache.icon(for: entry.fileExtension)
@@ -658,14 +800,80 @@ private final class ArchiveCollectionRootView: NSView {
     }
 }
 
+enum FolderIconRenderer {
+    static let folderImage: NSImage = {
+        let image = NSImage(size: NSSize(width: 100, height: 100), flipped: false) { _ in
+            let blue = NSColor(srgbRed: 0x5B / 255.0, green: 0x9C / 255.0, blue: 0xF2 / 255.0, alpha: 1)
+            blue.setFill()
+            let tab = NSBezierPath(
+                roundedRect: NSRect(x: 9, y: 68, width: 38, height: 18),
+                xRadius: 6,
+                yRadius: 6
+            )
+            tab.fill()
+            let body = NSBezierPath(
+                roundedRect: NSRect(x: 7, y: 20, width: 86, height: 58),
+                xRadius: 8,
+                yRadius: 8
+            )
+            body.fill()
+            NSColor.white.setFill()
+            let line = NSBezierPath(
+                roundedRect: NSRect(x: 7, y: 64, width: 86, height: 3),
+                xRadius: 1.5,
+                yRadius: 1.5
+            )
+            line.fill()
+            return true
+        }
+        image.isTemplate = false
+        return image
+    }()
+}
+
+private final class ArchiveNameLabel: NSTextField {
+    var isSelectedStyle = false {
+        didSet { needsDisplay = true }
+    }
+    var displayText = "" {
+        didSet {
+            guard stringValue != displayText else { return }
+            stringValue = displayText
+            needsDisplay = true
+        }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        if isSelectedStyle, !displayText.isEmpty, currentEditor() == nil {
+            let textSize = (displayText as NSString).size(withAttributes: [
+                .font: font ?? NSFont.systemFont(ofSize: 14),
+                .foregroundColor: NSColor.white
+            ])
+            let pillRect = NSRect(
+                x: max(0, (bounds.width - textSize.width) / 2 - 8),
+                y: max(0, (bounds.height - textSize.height) / 2 - 2),
+                width: min(bounds.width, textSize.width + 16),
+                height: textSize.height + 4
+            )
+            OneZipTheme.nsAccent.setFill()
+            NSBezierPath(
+                roundedRect: pillRect,
+                xRadius: 5,
+                yRadius: 5
+            ).fill()
+        }
+        super.draw(dirtyRect)
+    }
+}
+
 private final class CollectionRubberBandView: NSView {
     override var isOpaque: Bool { false }
 
     override func draw(_ dirtyRect: NSRect) {
         guard !bounds.isEmpty else { return }
-        NSColor.controlAccentColor.withAlphaComponent(0.12).setFill()
+        OneZipTheme.nsAccent.withAlphaComponent(0.12).setFill()
         bounds.fill()
-        NSColor.controlAccentColor.withAlphaComponent(0.8).setStroke()
+        OneZipTheme.nsAccent.withAlphaComponent(0.8).setStroke()
         let path = NSBezierPath(rect: bounds.insetBy(dx: 0.5, dy: 0.5))
         path.lineWidth = 1
         path.stroke()

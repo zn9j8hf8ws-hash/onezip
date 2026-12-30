@@ -53,74 +53,57 @@ private final class WindowResizeOverlayView: NSView {
     }
 
     override func resetCursorRects() {
-        let width = bounds.width
-        let height = bounds.height
-        addCursorRect(
-            NSRect(
-                x: 0,
-                y: cornerThickness,
-                width: edgeThickness,
-                height: max(0, height - cornerThickness * 2)
+        guard let window else { return }
+        let width = window.frame.width
+        let height = window.frame.height
+        let rects: [(NSRect, NSCursor)] = [
+            (
+                NSRect(
+                    x: 0,
+                    y: cornerThickness,
+                    width: edgeThickness,
+                    height: max(0, height - cornerThickness * 2)
+                ),
+                .resizeLeftRight
             ),
-            cursor: .resizeLeftRight
-        )
-        addCursorRect(
-            NSRect(
-                x: max(0, width - edgeThickness),
-                y: cornerThickness,
-                width: edgeThickness,
-                height: max(0, height - cornerThickness * 2)
+            (
+                NSRect(
+                    x: max(0, width - edgeThickness),
+                    y: cornerThickness,
+                    width: edgeThickness,
+                    height: max(0, height - cornerThickness * 2)
+                ),
+                .resizeLeftRight
             ),
-            cursor: .resizeLeftRight
-        )
-        addCursorRect(
-            NSRect(
-                x: cornerThickness,
-                y: 0,
-                width: max(0, width - cornerThickness * 2),
-                height: edgeThickness
+            (
+                NSRect(
+                    x: cornerThickness,
+                    y: 0,
+                    width: max(0, width - cornerThickness * 2),
+                    height: edgeThickness
+                ),
+                .resizeUpDown
             ),
-            cursor: .resizeUpDown
-        )
-        addCursorRect(
-            NSRect(
-                x: cornerThickness,
-                y: max(0, height - edgeThickness),
-                width: max(0, width - cornerThickness * 2),
-                height: edgeThickness
+            (
+                NSRect(
+                    x: cornerThickness,
+                    y: max(0, height - edgeThickness),
+                    width: max(0, width - cornerThickness * 2),
+                    height: edgeThickness
+                ),
+                .resizeUpDown
             ),
-            cursor: .resizeUpDown
-        )
-
-        let size = NSSize(width: cornerThickness, height: cornerThickness)
-        addCursorRect(NSRect(origin: .zero, size: size), cursor: .crosshair)
-        addCursorRect(
-            NSRect(
-                x: width - cornerThickness,
-                y: 0,
-                width: size.width,
-                height: size.height
-            ),
-            cursor: .crosshair
-        )
-        addCursorRect(
-            NSRect(
-                x: 0,
-                y: height - cornerThickness,
-                width: size.width,
-                height: size.height
-            ),
-            cursor: .crosshair
-        )
-        addCursorRect(
-            NSRect(
-                x: width - cornerThickness,
-                y: height - cornerThickness,
-                width: size.width,
-                height: size.height
-            ),
-            cursor: .crosshair
-        )
+            (NSRect(x: 0, y: 0, width: cornerThickness, height: cornerThickness), .crosshair),
+            (NSRect(x: width - cornerThickness, y: 0, width: cornerThickness, height: cornerThickness), .crosshair),
+            (NSRect(x: 0, y: height - cornerThickness, width: cornerThickness, height: cornerThickness), .crosshair),
+            (NSRect(x: width - cornerThickness, y: height - cornerThickness, width: cornerThickness, height: cornerThickness), .crosshair)
+        ]
+        for (windowRect, cursor) in rects {
+            let viewRect = convert(windowRect, from: nil).intersection(bounds)
+            if !viewRect.isEmpty {
+                addCursorRect(viewRect, cursor: cursor)
+            }
+        }
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -189,15 +172,19 @@ private final class WindowResizeOverlayView: NSView {
     }
 
     private func edges(at point: NSPoint) -> ResizeEdges {
+        // 只在窗口真正的外边缘响应缩放，避免标题栏/工具栏内部误触发。
+        let windowPoint = convert(point, to: nil)
+        let width = window?.frame.width ?? bounds.width
+        let height = window?.frame.height ?? bounds.height
         var edges: ResizeEdges = []
-        let inLeftEdge = point.x <= edgeThickness
-        let inRightEdge = point.x >= bounds.width - edgeThickness
-        let inBottomEdge = point.y <= edgeThickness
-        let inTopEdge = point.y >= bounds.height - edgeThickness
-        let inLeftCorner = point.x <= cornerThickness
-        let inRightCorner = point.x >= bounds.width - cornerThickness
-        let inBottomCorner = point.y <= cornerThickness
-        let inTopCorner = point.y >= bounds.height - cornerThickness
+        let inLeftEdge = windowPoint.x <= edgeThickness
+        let inRightEdge = windowPoint.x >= width - edgeThickness
+        let inBottomEdge = windowPoint.y <= edgeThickness
+        let inTopEdge = windowPoint.y >= height - edgeThickness
+        let inLeftCorner = windowPoint.x <= cornerThickness
+        let inRightCorner = windowPoint.x >= width - cornerThickness
+        let inBottomCorner = windowPoint.y <= cornerThickness
+        let inTopCorner = windowPoint.y >= height - cornerThickness
 
         if inLeftEdge || (inLeftCorner && (inTopCorner || inBottomCorner)) {
             edges.insert(.left)

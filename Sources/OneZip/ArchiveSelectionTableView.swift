@@ -2,25 +2,66 @@ import AppKit
 
 final class ArchiveSelectionTableView: NSTableView {
     var onDoubleClickRow: ((Int) -> Void)?
+    var onRenameRow: ((Int, NSPoint) -> Void)?
+    private var pendingRenameRow = -1
+    private var pendingRenamePoint = NSPoint.zero
     var onDragEnded: ((NSDragOperation) -> Void)?
     var onContextMenu: ((Int?) -> NSMenu?)?
     private var selectionOrigin: NSPoint?
     private var initialSelection = IndexSet()
     private let rubberBandView = RubberBandSelectionView()
 
+    private var pendingRenameWorkItem: DispatchWorkItem?
+
+    private func cancelPendingRename() {
+        pendingRenameWorkItem?.cancel()
+        pendingRenameWorkItem = nil
+        pendingRenameRow = -1
+    }
+
+    private func scheduleRenameIfNeeded() {
+        guard pendingRenameRow >= 0, pendingRenameRow < numberOfRows else { return }
+        let row = pendingRenameRow
+        let point = pendingRenamePoint
+        pendingRenameWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.pendingRenameRow == row else { return }
+            self.pendingRenameRow = -1
+            self.pendingRenameWorkItem = nil
+            self.onRenameRow?(row, point)
+        }
+        pendingRenameWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.28, execute: work)
+    }
+
     override func mouseDown(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
         if event.clickCount == 2 {
+            cancelPendingRename()
             let clickedRow = row(at: point)
             if clickedRow >= 0 {
                 onDoubleClickRow?(clickedRow)
                 return
             }
         }
-        guard row(at: point) == -1 else {
+        let clickedRow = row(at: point)
+        guard clickedRow == -1 else {
+            if event.clickCount == 1,
+               selectedRowIndexes.contains(clickedRow),
+               event.modifierFlags.intersection([.command, .shift, .option, .control]).isEmpty,
+               let window = event.window {
+                pendingRenameRow = clickedRow
+                pendingRenamePoint = window.convertPoint(toScreen: event.locationInWindow)
+            } else {
+                cancelPendingRename()
+            }
             super.mouseDown(with: event)
+            // NSTableView 在 super.mouseDown 内部完成鼠标跟踪，mouseUp 不一定会回调；
+            // 延迟到双击判定窗口之后再弹出重命名浮层。
+            scheduleRenameIfNeeded()
             return
         }
+        cancelPendingRename()
 
         window?.makeFirstResponder(self)
         selectionOrigin = point
@@ -90,9 +131,9 @@ private final class RubberBandSelectionView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         guard !bounds.isEmpty else { return }
-        NSColor.controlAccentColor.withAlphaComponent(0.12).setFill()
+        OneZipTheme.nsAccent.withAlphaComponent(0.12).setFill()
         bounds.fill()
-        NSColor.controlAccentColor.withAlphaComponent(0.8).setStroke()
+        OneZipTheme.nsAccent.withAlphaComponent(0.8).setStroke()
         let path = NSBezierPath(rect: bounds.insetBy(dx: 0.5, dy: 0.5))
         path.lineWidth = 1
         path.stroke()

@@ -13,20 +13,24 @@ struct ArchiveTableView: NSViewRepresentable {
     func makeNSView(context: Context) -> NSScrollView {
         let tableView = ArchiveSelectionTableView()
         tableView.headerView = NSTableHeaderView()
-        tableView.rowHeight = 30
-        tableView.intercellSpacing = NSSize(width: 4, height: 2)
+        tableView.style = .plain
+        tableView.rowHeight = 34
+        tableView.intercellSpacing = NSSize(width: 4, height: 4)
         tableView.usesAlternatingRowBackgroundColors = false
         tableView.backgroundColor = .clear
         tableView.allowsMultipleSelection = true
         tableView.allowsEmptySelection = true
         tableView.allowsColumnReordering = false
         tableView.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
-        tableView.selectionHighlightStyle = .regular
+        tableView.selectionHighlightStyle = .none
         tableView.registerForDraggedTypes([ArchiveDragPasteboard.type])
         tableView.dataSource = context.coordinator
         tableView.delegate = context.coordinator
         tableView.onDoubleClickRow = { [weak coordinator = context.coordinator] row in
             coordinator?.openRow(row)
+        }
+        tableView.onRenameRow = { [weak coordinator = context.coordinator] row, point in
+            coordinator?.beginRename(row: row, at: point)
         }
         tableView.onDragEnded = { [weak coordinator = context.coordinator] operation in
             coordinator?.dragEnded(operation)
@@ -37,6 +41,7 @@ struct ArchiveTableView: NSViewRepresentable {
         tableView.setDraggingSourceOperationMask([.copy, .delete], forLocal: false)
         tableView.setDraggingSourceOperationMask([.copy, .move], forLocal: true)
         context.coordinator.tableView = tableView
+        context.coordinator.restoreSavedColumnWidths()
 
         let nameColumn = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("name"))
         nameColumn.title = "名称"
@@ -79,6 +84,7 @@ struct ArchiveTableView: NSViewRepresentable {
         scrollView.autohidesScrollers = true
         scrollView.drawsBackground = false
         context.coordinator.scrollView = scrollView
+        context.coordinator.installScrollObserver(scrollView)
         return scrollView
     }
 
@@ -91,16 +97,115 @@ struct ArchiveTableView: NSViewRepresentable {
         private weak var model: AppModel?
         weak var tableView: NSTableView?
         weak var scrollView: NSScrollView?
-        private var entries: [ArchiveEntry] = []
+        private var rows: [ArchiveListRow] = []
         private var archive: ArchiveContents?
         private let promiseStore = ArchivePromiseStore()
         private var contextMenuController: ArchiveContextMenuController?
         private var isApplyingSelection = false
         private var isApplyingSort = false
+        private var lastScrollToken = UUID()
+        private var scrollObserver: NSObjectProtocol?
+
+        func installScrollObserver(_ scrollView: NSScrollView) {
+            let clip = scrollView.contentView
+            clip.postsBoundsChangedNotifications = true
+            scrollObserver = NotificationCenter.default.addObserver(
+                forName: NSView.boundsDidChangeNotification,
+                object: clip,
+                queue: .main
+            ) { [weak self, weak clip] _ in
+                MainActor.assumeIsolated {
+                    guard let self, let clip, let model = self.model,
+                          self.lastScrollToken == model.scrollRequestToken else { return }
+                    model.currentScrollPoint = clip.bounds.origin
+                }
+            }
+        }
+        private static let columnWidthsKey = "archiveListColumnWidths"
+
+        func restoreSavedColumnWidths() {
+            guard let tableView else { return }
+            let saved = UserDefaults.standard.dictionary(
+                forKey: Self.columnWidthsKey
+            ) as? [String: Double] ?? [:]
+            for column in tableView.tableColumns {
+                guard let width = saved[column.identifier.rawValue] else { continue }
+                column.width = max(
+                    column.minWidth,
+                    min(column.maxWidth, CGFloat(width))
+                )
+            }
+            if let header = tableView.headerView {
+                let menu = NSMenu()
+                let item = NSMenuItem(
+                    title: "恢复自动列宽",
+                    action: #selector(restoreAutoColumnWidths),
+                    keyEquivalent: ""
+                )
+                item.target = self
+                menu.addItem(item)
+                header.menu = menu
+            }
+        }
+
+        @objc func restoreAutoColumnWidths() {
+            guard let tableView else { return }
+            for column in tableView.tableColumns {
+                switch column.identifier.rawValue {
+                case "name": column.width = 460
+                case "size": column.width = 92
+                case "modified": column.width = 145
+                default: break
+                }
+            }
+            UserDefaults.standard.removeObject(forKey: Self.columnWidthsKey)
+            saveColumnWidths()
+        }
+
+        func tableViewColumnDidResize(_ notification: Notification) {
+            saveColumnWidths()
+        }
+
+        private func saveColumnWidths() {
+            guard let tableView else { return }
+            var widths: [String: Double] = [:]
+            for column in tableView.tableColumns {
+                widths[column.identifier.rawValue] = Double(column.width)
+            }
+            UserDefaults.standard.set(widths, forKey: Self.columnWidthsKey)
+        }
 
         init(model: AppModel) {
             self.model = model
             self.contextMenuController = ArchiveContextMenuController(model: model)
+        }
+
+        func beginRename(row: Int, at screenPoint: NSPoint) {
+            guard let model, model.listRows.indices.contains(row) else { return }
+            let entry = model.listRows[row].entry
+            guard model.canEditCurrentArchive, !model.isBusy else { return }
+            model.selection = [entry.id]
+            model.beginInlineRename(entry, at: screenPoint)
+        }
+
+        private func scrollToSelectionIfNeeded(_ model: AppModel) {
+            guard let tableView, let scrollView, lastScrollToken != model.scrollRequestToken else { return }
+            lastScrollToken = model.scrollRequestToken
+            let clip = scrollView.contentView
+            let shouldRestorePoint = model.restoredScrollPoint != .zero
+            if shouldRestorePoint {
+                let docHeight = tableView.frame.height
+                let maxY = max(0, docHeight - clip.bounds.height)
+                let target = NSPoint(x: 0, y: min(max(model.restoredScrollPoint.y, 0), maxY))
+                clip.scroll(to: target)
+                scrollView.reflectScrolledClipView(clip)
+                model.currentScrollPoint = target
+            }
+            guard let row = model.listRows.firstIndex(where: { model.selection.contains($0.entry.id) }) else { return }
+            let rowRect = tableView.rect(ofRow: row)
+            if !shouldRestorePoint || !clip.bounds.intersects(rowRect) {
+                tableView.scrollRowToVisible(row)
+            }
         }
 
         func update(model: AppModel) {
@@ -108,7 +213,7 @@ struct ArchiveTableView: NSViewRepresentable {
             if contextMenuController == nil {
                 contextMenuController = ArchiveContextMenuController(model: model)
             }
-            entries = model.visibleEntries
+            rows = model.listRows
             archive = model.archive
             guard let tableView else { return }
             if !isApplyingSort {
@@ -124,12 +229,12 @@ struct ArchiveTableView: NSViewRepresentable {
             isApplyingSelection = true
             tableView.reloadData()
             let indexes = IndexSet(
-                entries.indices.filter { model.selection.contains(entries[$0].id) }
+                rows.indices.filter { model.selection.contains(rows[$0].entry.id) }
             )
             tableView.selectRowIndexes(indexes, byExtendingSelection: false)
             if let scrollView {
                 let rowHeight = tableView.rowHeight + tableView.intercellSpacing.height
-                let contentHeight = CGFloat(entries.count) * rowHeight
+                let contentHeight = CGFloat(rows.count) * rowHeight
                 let viewportHeight = scrollView.contentView.bounds.height
                 tableView.frame = NSRect(
                     x: 0,
@@ -139,10 +244,27 @@ struct ArchiveTableView: NSViewRepresentable {
                 )
             }
             isApplyingSelection = false
+            scrollToSelectionIfNeeded(model)
         }
 
         func numberOfRows(in tableView: NSTableView) -> Int {
-            entries.count
+            rows.count
+        }
+
+        func tableView(
+            _ tableView: NSTableView,
+            rowViewForRow row: Int
+        ) -> NSTableRowView? {
+            let identifier = NSUserInterfaceItemIdentifier("ArchiveTableRowView")
+            if let view = tableView.makeView(
+                withIdentifier: identifier,
+                owner: self
+            ) as? ArchiveTableRowView {
+                return view
+            }
+            let view = ArchiveTableRowView()
+            view.identifier = identifier
+            return view
         }
 
         func tableView(
@@ -150,10 +272,11 @@ struct ArchiveTableView: NSViewRepresentable {
             viewFor tableColumn: NSTableColumn?,
             row: Int
         ) -> NSView? {
-            guard entries.indices.contains(row), let model, let tableColumn else {
+            guard rows.indices.contains(row), let model, let tableColumn else {
                 return nil
             }
-            let entry = entries[row]
+            let listRow = rows[row]
+            let entry = listRow.entry
             switch tableColumn.identifier.rawValue {
             case "name":
                 let identifier = NSUserInterfaceItemIdentifier("ArchiveNameCell")
@@ -162,10 +285,14 @@ struct ArchiveTableView: NSViewRepresentable {
                     owner: self
                 ) as? ArchiveNameCellView ?? ArchiveNameCellView()
                 cell.identifier = identifier
+                let hasChildren = entry.isDirectory && model.hasChildren(of: entry.path)
                 cell.configure(
                     entry: entry,
                     query: model.searchText,
-                    model: model
+                    model: model,
+                    depth: listRow.depth,
+                    isExpanded: listRow.isExpanded,
+                    hasChildren: hasChildren
                 )
                 return cell
             case "size":
@@ -194,7 +321,6 @@ struct ArchiveTableView: NSViewRepresentable {
                             .day()
                             .hour()
                             .minute()
-                            .second()
                     ) ?? ""
                 return cell
             }
@@ -224,7 +350,7 @@ struct ArchiveTableView: NSViewRepresentable {
                 return
             }
             let selected = IndexSet(tableView.selectedRowIndexes).compactMap { index in
-                entries.indices.contains(index) ? entries[index].id : nil
+                rows.indices.contains(index) ? rows[index].entry.id : nil
             }
             model.selection = Set(selected)
         }
@@ -233,10 +359,10 @@ struct ArchiveTableView: NSViewRepresentable {
             _ tableView: NSTableView,
             pasteboardWriterForRow row: Int
         ) -> NSPasteboardWriting? {
-            guard entries.indices.contains(row), let model, let archive else {
+            guard rows.indices.contains(row), let model, let archive else {
                 return nil
             }
-            let entry = entries[row]
+            let entry = rows[row].entry
             return promiseStore.provider(
                 for: entry,
                 archive: archive,
@@ -261,7 +387,7 @@ struct ArchiveTableView: NSViewRepresentable {
                   payload.archivePath == archive.url.standardizedFileURL.path else {
                 return []
             }
-            if entries.indices.contains(row), entries[row].isDirectory {
+            if rows.indices.contains(row), rows[row].entry.isDirectory {
                 tableView.setDropRow(row, dropOperation: .on)
             } else {
                 tableView.setDropRow(-1, dropOperation: .on)
@@ -276,7 +402,7 @@ struct ArchiveTableView: NSViewRepresentable {
             forRowIndexes rowIndexes: IndexSet
         ) {
             let paths = rowIndexes.compactMap { row in
-                entries.indices.contains(row) ? entries[row].path : nil
+                rows.indices.contains(row) ? rows[row].entry.path : nil
             }
             if let archive, !paths.isEmpty {
                 model?.beginInternalDrag(archive: archive, paths: paths)
@@ -303,9 +429,9 @@ struct ArchiveTableView: NSViewRepresentable {
             guard let payload = model.activeInternalDrag else { return false }
             let destinationPath: String
             if dropOperation == .on,
-               entries.indices.contains(row),
-               entries[row].isDirectory {
-                destinationPath = entries[row].path
+               rows.indices.contains(row),
+               rows[row].entry.isDirectory {
+                destinationPath = rows[row].entry.path
             } else {
                 destinationPath = model.currentPath
             }
@@ -319,10 +445,10 @@ struct ArchiveTableView: NSViewRepresentable {
         }
 
         func openRow(_ row: Int) {
-            guard let model, entries.indices.contains(row) else {
+            guard let model, rows.indices.contains(row) else {
                 return
             }
-            model.enter(entries[row])
+            model.enter(rows[row].entry)
         }
 
         func dragEnded(_ operation: NSDragOperation) {
@@ -337,12 +463,12 @@ struct ArchiveTableView: NSViewRepresentable {
 
         func contextMenu(row: Int?) -> NSMenu? {
             guard let model, let tableView else { return nil }
-            guard let row, entries.indices.contains(row) else {
+            guard let row, rows.indices.contains(row) else {
                 model.selection = []
                 tableView.deselectAll(nil)
                 return contextMenuController?.menu(for: nil)
             }
-            let entry = entries[row]
+            let entry = rows[row].entry
             if !model.selection.contains(entry.id) {
                 model.selection = [entry.id]
                 tableView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
@@ -352,26 +478,26 @@ struct ArchiveTableView: NSViewRepresentable {
 
         @objc func contextOpen() {
             guard let model, let tableView,
-                  entries.indices.contains(tableView.clickedRow) else {
+                  rows.indices.contains(tableView.clickedRow) else {
                 return
             }
-            model.enter(entries[tableView.clickedRow])
+            model.enter(rows[tableView.clickedRow].entry)
         }
 
         @objc func contextReveal() {
             guard let model, let tableView,
-                  entries.indices.contains(tableView.clickedRow) else {
+                  rows.indices.contains(tableView.clickedRow) else {
                 return
             }
-            model.revealTemporaryFile(for: entries[tableView.clickedRow])
+            model.revealTemporaryFile(for: rows[tableView.clickedRow].entry)
         }
 
         @objc func contextCopyPath() {
             guard let model, let tableView,
-                  entries.indices.contains(tableView.clickedRow) else {
+                  rows.indices.contains(tableView.clickedRow) else {
                 return
             }
-            model.copyPath(entries[tableView.clickedRow])
+            model.copyPath(rows[tableView.clickedRow].entry)
         }
 
         private func makeTextCell(
@@ -379,7 +505,7 @@ struct ArchiveTableView: NSViewRepresentable {
         ) -> NSTableCellView {
             let cell = NSTableCellView()
             let field = NSTextField(labelWithString: "")
-            field.font = .systemFont(ofSize: 11)
+            field.font = .systemFont(ofSize: 12)
             field.textColor = .secondaryLabelColor
             field.alignment = identifier.rawValue == "ArchiveSizeCell" ? .right : .left
             field.translatesAutoresizingMaskIntoConstraints = false
@@ -395,10 +521,85 @@ struct ArchiveTableView: NSViewRepresentable {
     }
 }
 
+final class ArchiveTableRowView: NSTableRowView {
+    private var isHovered = false
+    private var hoverTrackingArea: NSTrackingArea?
+
+    private static let selectedFill = NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? NSColor(calibratedRed: 0.56, green: 0.40, blue: 1.0, alpha: 0.24)
+            : NSColor(calibratedRed: 0.45, green: 0.18, blue: 0.96, alpha: 0.12)
+    }
+
+    private static let hoverFill = NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? NSColor(calibratedWhite: 1.0, alpha: 0.06)
+            : NSColor(calibratedWhite: 0.0, alpha: 0.045)
+    }
+
+    override var isSelected: Bool {
+        didSet {
+            if oldValue != isSelected {
+                needsDisplay = true
+            }
+        }
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverTrackingArea {
+            removeTrackingArea(hoverTrackingArea)
+        }
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverTrackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        if !isHovered {
+            isHovered = true
+            needsDisplay = true
+        }
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        if isHovered {
+            isHovered = false
+            needsDisplay = true
+        }
+    }
+
+    override func drawBackground(in dirtyRect: NSRect) {
+        NSColor.clear.setFill()
+        bounds.fill()
+        let rect = bounds.insetBy(dx: 4, dy: 2)
+        let path = NSBezierPath(roundedRect: rect, xRadius: 8, yRadius: 8)
+        if isSelected {
+            Self.selectedFill.setFill()
+            path.fill()
+        } else if isHovered {
+            Self.hoverFill.setFill()
+            path.fill()
+        }
+    }
+
+    override func drawSelection(in dirtyRect: NSRect) {
+        // Selection is drawn as a rounded lavender fill in drawBackground(in:).
+    }
+}
+
 @MainActor
 private final class ArchiveNameCellView: NSTableCellView {
+    private let disclosureButton = NSButton()
     private let archiveIcon = NSImageView()
     private let label = NSTextField(labelWithString: "")
+    private var chevronLeading: NSLayoutConstraint?
+    private var onToggleExpand: (() -> Void)?
     private var thumbnailTask: Task<Void, Never>?
     private var currentEntryID: String?
     private var hoverController: ArchiveHoverPreviewController?
@@ -406,6 +607,12 @@ private final class ArchiveNameCellView: NSTableCellView {
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
+        disclosureButton.translatesAutoresizingMaskIntoConstraints = false
+        disclosureButton.isBordered = false
+        disclosureButton.imagePosition = .imageOnly
+        disclosureButton.contentTintColor = .secondaryLabelColor
+        disclosureButton.target = self
+        disclosureButton.action = #selector(toggleExpand)
         archiveIcon.translatesAutoresizingMaskIntoConstraints = false
         archiveIcon.imageScaling = .scaleProportionallyDown
         archiveIcon.wantsLayer = true
@@ -413,11 +620,21 @@ private final class ArchiveNameCellView: NSTableCellView {
         archiveIcon.layer?.masksToBounds = true
         label.translatesAutoresizingMaskIntoConstraints = false
         label.lineBreakMode = .byTruncatingMiddle
-        label.font = .systemFont(ofSize: 12)
+        label.font = .systemFont(ofSize: 13)
+        addSubview(disclosureButton)
         addSubview(archiveIcon)
         addSubview(label)
+        let leading = disclosureButton.leadingAnchor.constraint(
+            equalTo: leadingAnchor,
+            constant: 3
+        )
+        chevronLeading = leading
         NSLayoutConstraint.activate([
-            archiveIcon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 3),
+            leading,
+            disclosureButton.centerYAnchor.constraint(equalTo: centerYAnchor),
+            disclosureButton.widthAnchor.constraint(equalToConstant: 14),
+            disclosureButton.heightAnchor.constraint(equalToConstant: 20),
+            archiveIcon.leadingAnchor.constraint(equalTo: disclosureButton.trailingAnchor, constant: 2),
             archiveIcon.centerYAnchor.constraint(equalTo: centerYAnchor),
             archiveIcon.widthAnchor.constraint(equalToConstant: 22),
             archiveIcon.heightAnchor.constraint(equalToConstant: 22),
@@ -431,10 +648,38 @@ private final class ArchiveNameCellView: NSTableCellView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    func configure(entry: ArchiveEntry, query: String, model: AppModel) {
+    @objc private func toggleExpand() {
+        onToggleExpand?()
+    }
+
+    func configure(
+        entry: ArchiveEntry,
+        query: String,
+        model: AppModel,
+        depth: Int,
+        isExpanded: Bool,
+        hasChildren: Bool
+    ) {
         thumbnailTask?.cancel()
         hoverController?.endHover()
         currentEntryID = entry.id
+        chevronLeading?.constant = 3 + CGFloat(depth) * 16
+        if entry.isDirectory && hasChildren {
+            disclosureButton.isHidden = false
+            disclosureButton.isEnabled = true
+            disclosureButton.image = NSImage(
+                systemSymbolName: isExpanded ? "chevron.down" : "chevron.right",
+                accessibilityDescription: isExpanded ? "收起文件夹" : "展开文件夹"
+            )
+            onToggleExpand = { [weak model] in
+                model?.toggleFolderExpansion(entry.path)
+            }
+        } else {
+            disclosureButton.isHidden = true
+            disclosureButton.isEnabled = false
+            disclosureButton.image = nil
+            onToggleExpand = nil
+        }
         hoverController = ArchiveHoverPreviewController(
             model: model,
             entry: entry,
@@ -447,12 +692,26 @@ private final class ArchiveNameCellView: NSTableCellView {
                 systemSymbolName: "folder.fill",
                 accessibilityDescription: "文件夹"
             )
-            archiveIcon.contentTintColor = .controlAccentColor
+            archiveIcon.contentTintColor = NSColor(
+                calibratedRed: 0.27,
+                green: 0.61,
+                blue: 0.98,
+                alpha: 1
+            )
         } else {
             archiveIcon.image = FileIconCache.icon(for: entry.fileExtension)
         }
         let displayName = query.isEmpty ? entry.displayName : entry.displayPath
         label.attributedStringValue = highlightedName(displayName, query: query)
+        let highlighted = model.isEditHighlighted(entry.path)
+        wantsLayer = true
+        layer?.cornerRadius = 4
+        layer?.backgroundColor = highlighted
+            ? NSColor.systemGreen.withAlphaComponent(0.16).cgColor
+            : NSColor.clear.cgColor
+        if highlighted {
+            toolTip = entry.displayPath + "（刚刚新增或替换）"
+        }
         guard entry.isImage else { return }
         thumbnailTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -491,7 +750,7 @@ private final class ArchiveNameCellView: NSTableCellView {
     private func highlightedName(_ name: String, query: String) -> NSAttributedString {
         let result = NSMutableAttributedString(
             string: name,
-            attributes: [.font: NSFont.systemFont(ofSize: 12)]
+            attributes: [.font: NSFont.systemFont(ofSize: 13)]
         )
         guard !query.isEmpty else { return result }
         let nsRange = NSRange(location: 0, length: (name as NSString).length)
@@ -503,7 +762,7 @@ private final class ArchiveNameCellView: NSTableCellView {
         if queryRange.location != NSNotFound {
             result.addAttributes(
                 [
-                    .foregroundColor: NSColor.controlAccentColor,
+                    .foregroundColor: OneZipTheme.nsAccent,
                     .font: NSFont.systemFont(ofSize: 12, weight: .semibold)
                 ],
                 range: queryRange
