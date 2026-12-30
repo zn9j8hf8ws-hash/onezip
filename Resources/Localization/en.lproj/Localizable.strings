@@ -1,6 +1,6 @@
 "\n\n注意：所选项目包含加密条目。删除后这些加密内容会被彻底移除；其他未删除项目的密码保护保持不变。此操作不会自动移除密码。" = "\n\nNote: The selected items include encrypted entries. Deleting them permanently removes that encrypted content; other remaining items keep their password protection. This operation does not remove the password automatically.";
 "\n\n这是加密压缩包，修改会使用当前已解锁密码重新写入。" = "\n\nThis is an encrypted archive; changes will be rewritten with the currently unlocked password.";
-"\n        ⌘O 打开压缩包 · ⇧⌘O 在新窗口打开\n        ⌘N 创建压缩包 · ⇧⌘N 新建文件夹\n        ⌘E 全部解压 · ⇧⌘E 解压所选项目\n        ⌥⌘E 全部解压到… · ⇧⌥⌘E 解压所选项目到…\n        ⌘A 全选 · ⌘X / ⌘C / ⌘V 剪切 / 拷贝 / 粘贴\n        ⌘⌫ 删除 · ⌘↩ 原地重命名 · ⌥⌘R 批量重命名\n        ⌘F 搜索 · ⌘↑ 上一级 · ⌘[ / ⌘] 后退 / 前进\n        ⌘⌥I 显示/隐藏检查器 · ⇧⌘. 显示/隐藏辅助项目\n        空格 预览 · 回车 重命名\n        " = "\n        ⌘O Open Archive · ⇧⌘O Open in New Window\n        ⌘N Create Archive · ⇧⌘N New Folder\n        ⌘E Extract All · ⇧⌘E Extract Selected\n        ⌥⌘E Extract All To… · ⇧⌥⌘E Extract Selected To…\n        ⌘A Select All · ⌘X / ⌘C / ⌘V Cut / Copy / Paste\n        ⌘⌫ Delete · ⌘↩ Rename in Place · ⌥⌘R Batch Rename\n        ⌘F Search · ⌘↑ Enclosing Folder · ⌘[ / ⌘] Back / Forward\n        ⌘⌥I Show/Hide Inspector · ⇧⌘. Show/Hide Auxiliary Items\n        Space Quick Look · Return Rename\n        ";
+"\n        ⌘O 打开压缩包 · ⇧⌘O 在新窗口打开\n        ⌘N 创建压缩包 · ⇧⌘N 新建文件夹\n        ⌘E 全部解压 · ⇧⌘E 解压所选项目\n        ⌥⌘E 全部解压到… · ⇧⌥⌘E 解压所选项目到…\n        ⌘A 全选 · ⌘X / ⌘C / ⌘V 剪切 / 拷贝 / 粘贴\n        ⌘⌫ 删除 · ⌘↩ 原地重命名 · ⌥⌘R 批量重命名\n        ⌘F 搜索 · ⌘↑ 上一级 · ⌘[ / ⌘] 后退 / 前进\n        ⌘⌥I 显示/隐藏详情 · ⇧⌘. 显示/隐藏辅助项目\n        空格 预览 · 回车 重命名\n        " = "\n        ⌘O Open Archive · ⇧⌘O Open in New Window\n        ⌘N Create Archive · ⇧⌘N New Folder\n        ⌘E Extract All · ⇧⌘E Extract Selected\n        ⌥⌘E Extract All To… · ⇧⌥⌘E Extract Selected To…\n        ⌘A Select All · ⌘X / ⌘C / ⌘V Cut / Copy / Paste\n        ⌘⌫ Delete · ⌘↩ Rename in Place · ⌥⌘R Batch Rename\n        ⌘F Search · ⌘↑ Enclosing Folder · ⌘[ / ⌘] Back / Forward\n        ⌘⌥I Show/Hide Details · ⇧⌘. Show/Hide Auxiliary Items\n        Space Quick Look · Return Rename\n        ";
 "\n注意：若替换文件夹，会同时替换该文件夹及其内部全部项目，不能只替换父级而保留旧子项。" = "\nNote: Replacing a folder replaces the folder and everything inside it; you cannot keep old children while replacing only the parent.";
 "\n符号链接：%@" = "\nSymbolic link: %@";
 " : currentPath)”，其他文件夹中的同名项目不会被替换。是否继续？" = " : currentPath)”, items with the same name in other folders will not be replaced. Continue?";
@@ -724,6 +724,7 @@
 "显示密码" = "Show Password";
 "显示日志" = "Show Log";
 "显示检查器" = "Show Inspector";
+"显示详情" = "Show Details";
 "显示简介…" = "Show Info…";
 "显示辅助文件" = "Show Auxiliary Files";
 "显示辅助项目" = "Show Auxiliary Items";
@@ -1091,7 +1092,8 @@
 "跳过引导" = "Skip";
 "输入主密码" = "Enter Master Password";
 "输入新的压缩包文件名（含扩展名）。" = "Enter the new archive file name (including extension).";
-"过滤 .DS_Store、__MACOSX、AppleDouble、Icon、.git、.svn、node_modules 以及 Unix 套接字/FIFO。" = "Filter .DS_Store, __MACOSX, AppleDouble, Icon\\r, .git, .svn, node_modules, and Unix sockets/FIFOs.";
+"过滤 .DS_Store、__MACOSX、AppleDouble、Icon
+、.git、.svn、node_modules 以及 Unix 套接字/FIFO。" = "Filter .DS_Store, __MACOSX, AppleDouble, Icon\\r, .git, .svn, node_modules, and Unix sockets/FIFOs.";
 "过滤 .DS_Store、__MACOSX、AppleDouble、Icon\\r、.git、.svn、node_modules 以及 Unix 套接字/FIFO。" = "Filter .DS_Store, __MACOSX, AppleDouble, Icon\\r, .git, .svn, node_modules, and Unix sockets/FIFOs.";
 "过滤 macOS 和 Windows 辅助文件" = "Filter macOS and Windows auxiliary files";
 "过滤系统辅助文件（__MACOSX、._*、.DS_Store、Thumbs.db、卷索引）" = "Filter System Auxiliary Files (__MACOSX, ._*, .DS_Store, Thumbs.db, volume indexes)";
@@ -1163,6 +1165,7 @@
 "错误代码：%@\n请求：%@\n受影响文件：\n%@\n错误详情：\n%@" = "Error code: %@\nRequest: %@\nAffected files:\n%@\nError details:\n%@";
 "错误详情" = "Error Details";
 "隐藏检查器" = "Hide Inspector";
+"隐藏详情" = "Hide Details";
 "隐藏辅助项目" = "Hide Auxiliary Items";
 "需要密码" = "Password Required";
 "需要密码，已跳过。" = "Password required; skipped.";

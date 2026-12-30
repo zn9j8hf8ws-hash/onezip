@@ -31,7 +31,7 @@ struct BrowserChromeFooter: View {
                 .help(footerStatusText)
         }
         .padding(.horizontal, 24)
-        .frame(height: 94)
+        .frame(height: 58)
         .background(OneZipTheme.windowBackground)
     }
 
@@ -80,7 +80,7 @@ struct BrowserChromeFooter: View {
             .foregroundStyle(OneZipTheme.accent)
         }
         .padding(.horizontal, 18)
-        .frame(height: 46)
+        .frame(height: 35)
         .background(
             OneZipTheme.windowBackground,
             in: Capsule()
@@ -131,7 +131,7 @@ struct BrowserChromeFooter: View {
             }
             .foregroundStyle(Color.white)
             .padding(.horizontal, 24)
-            .frame(minWidth: 160, minHeight: 46)
+            .frame(minWidth: 160, minHeight: 35)
             .background(OneZipTheme.accent, in: Capsule())
             .opacity(disabled ? 0.45 : 1)
             .contentShape(Capsule())
@@ -164,7 +164,7 @@ struct BrowserChromeFooter: View {
                 enabled ? OneZipTheme.previewSelectedText : OneZipTheme.disabledText
             )
             .padding(.horizontal, 20)
-            .frame(height: 46)
+            .frame(height: 35)
             .background(
                 enabled
                     ? OneZipTheme.previewSelectedBackground
@@ -193,7 +193,7 @@ struct BrowserChromeFooter: View {
             }
             .foregroundStyle(windowAlwaysOnTop ? OneZipTheme.accent : OneZipTheme.textPrimary)
             .padding(.horizontal, 20)
-            .frame(height: 46)
+            .frame(height: 35)
             .background(OneZipTheme.windowBackground, in: Capsule())
             .overlay {
                 Capsule().stroke(

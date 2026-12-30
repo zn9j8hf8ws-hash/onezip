@@ -254,14 +254,12 @@ struct ArchiveBrowserView: NSViewRepresentable {
             atRow row: Int,
             column: Int
         ) {
-            guard let browserCell = cell as? NSBrowserCell,
-                  let item = browser.item(atRow: row, inColumn: column) as? BrowserNode else {
+            guard let item = browser.item(atRow: row, inColumn: column) as? BrowserNode else {
                 return
             }
-            browserCell.title = searchActive
+            let title = searchActive
                 ? item.entry.displayPath
                 : item.entry.displayName
-            browserCell.isLeaf = !item.isDirectory
             let image: NSImage
             if item.isDirectory {
                 let config = NSImage.SymbolConfiguration(
@@ -271,12 +269,28 @@ struct ArchiveBrowserView: NSViewRepresentable {
                     systemSymbolName: "folder.fill",
                     accessibilityDescription: "文件夹"
                 )?.withSymbolConfiguration(config) ?? FileIconCache.icon(for: "")
-                browserCell.image = image
             } else {
-                browserCell.image = FileIconCache.constrainedIcon(
+                image = FileIconCache.constrainedIcon(
                     for: item.entry.fileExtension,
                     maxDimension: 18
                 )
+            }
+            if let browserCell = cell as? NSBrowserCell {
+                browserCell.title = title
+                browserCell.isLeaf = !item.isDirectory
+                browserCell.image = image
+            } else if let textCell = cell as? NSTextFieldCell {
+                // macOS 15 的 NSBrowser 实际传入 NSTextFieldCell（纯文字单元格），
+                // 不会再传带图标的 NSBrowserCell；用图文混排把图标拼在文件名前面。
+                let font = textCell.font ?? NSFont.systemFont(ofSize: 13)
+                let attachment = NSTextAttachment()
+                attachment.attachmentCell = BrowserIconAttachmentCell(imageCell: image)
+                let attributed = NSMutableAttributedString()
+                attributed.append(NSAttributedString(attachment: attachment))
+                attributed.append(
+                    NSAttributedString(string: " " + title, attributes: [.font: font])
+                )
+                textCell.attributedStringValue = attributed
             }
         }
 
@@ -293,7 +307,9 @@ struct ArchiveBrowserView: NSViewRepresentable {
             selectionIndexesForProposedSelection proposedSelectionIndexes: IndexSet,
             inColumn column: Int
         ) -> IndexSet {
-            DispatchQueue.main.async { [weak self] in
+            // NSBrowser 在代理返回后才真正提交选中；若在提交前同步模型并触发
+            // SwiftUI 更新，这次鼠标点击的选中会被回滚（第二列起无法用鼠标选中）。
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
                 self?.syncSelection()
             }
             return proposedSelectionIndexes
@@ -490,7 +506,7 @@ struct ArchiveBrowserView: NSViewRepresentable {
             let hasChildren = !children[model.currentPath, default: []].isEmpty
             let desiredColumns = max(
                 1,
-                min(4, depth + (hasChildren ? 1 : 0))
+                depth + (hasChildren ? 1 : 0)
             )
             browser.maxVisibleColumns = desiredColumns
             DispatchQueue.main.async { [weak browser] in
@@ -704,5 +720,13 @@ private final class BrowserRubberBandView: NSView {
 
     override func hitTest(_ point: NSPoint) -> NSView? {
         nil
+    }
+}
+
+private final class BrowserIconAttachmentCell: NSTextAttachmentCell {
+    override func cellBaselineOffset() -> NSPoint {
+        var point = super.cellBaselineOffset()
+        point.y -= 3
+        return point
     }
 }

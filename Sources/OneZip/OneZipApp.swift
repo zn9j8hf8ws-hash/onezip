@@ -276,11 +276,9 @@ struct OneZipApp: App {
                 Divider()
 
                 Button(
-                    model.isInspectorVisible ? "隐藏检查器" : "显示检查器"
+                    model.isInspectorVisible ? "隐藏详情" : "显示详情"
                 ) {
-                    withAnimation(.easeInOut(duration: 0.18)) {
-                        model.isInspectorVisible.toggle()
-                    }
+                    model.isInspectorVisible.toggle()
                 }
                 .keyboardShortcut("i", modifiers: [.command, .option])
 

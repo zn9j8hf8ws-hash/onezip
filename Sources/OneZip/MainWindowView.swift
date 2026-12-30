@@ -5,15 +5,21 @@ import UniformTypeIdentifiers
 struct MainWindowView: View {
     @ObservedObject var model: AppModel
     @EnvironmentObject private var themeAccent: ThemeAccentStore
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isDropTargeted = false
     @State private var isWindowResizing = false
     @State private var dividerDragStartWidth: CGFloat?
-    @State private var dividerClampedAtMinimum = false
-    @State private var dividerHitMinimumOnce = false
     @State private var isDraggingDivider = false
     @State private var isHoveringDivider = false
-    @State private var pendingRestoreWidth: CGFloat = 0
-    @State private var lastWideInspectorWidth: CGFloat = 0
+    @State private var lastDividerClickTime = Date.distantPast
+    @State private var inspectorWidth: CGFloat = 0
+    @State private var inspectorContentWidth: CGFloat = InspectorMetrics.defaultWidth
+    @State private var inspectorContentVisible = false
+    @State private var inspectorMounted = false
+    @State private var showInspectorCapsule = false
+    @State private var isHoveringCapsule = false
+    @State private var capsuleRevealTask: Task<Void, Never>?
+    @State private var collapseFinishTask: Task<Void, Never>?
     @AppStorage("appearanceMode") private var appearanceMode = AppAppearance.system.rawValue
     @AppStorage("windowAlwaysOnTop") private var windowAlwaysOnTop = false
     @AppStorage("showAuxiliaryFiles") private var showAuxiliaryFiles = false
@@ -133,10 +139,9 @@ struct MainWindowView: View {
     }
 
     private func archiveWorkspace(availableWidth: CGFloat) -> some View {
-        let maxInspectorWidth = min(480, max(248, availableWidth - 560))
-        let inspectorWidth = min(
-            max(CGFloat(storedInspectorWidth), 248),
-            maxInspectorWidth
+        let maxInspectorWidth = min(
+            InspectorMetrics.maxWidth,
+            max(InspectorMetrics.minWidth, availableWidth - 560)
         )
         return VStack(spacing: 0) {
             HStack(spacing: 0) {
@@ -147,63 +152,114 @@ struct MainWindowView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                if model.isInspectorVisible {
-                    ArchiveInspectorView(model: model)
-                        .frame(width: inspectorWidth)
-                        .overlay(alignment: .leading) {
-                            inspectorResizeHandle(
-                                currentWidth: inspectorWidth,
-                                maxWidth: maxInspectorWidth
-                            )
-                            .offset(x: -6)
-                        }
-                        .transition(.move(edge: .trailing).combined(with: .opacity))
-                }
+                inspectorArea(maxWidth: maxInspectorWidth)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .overlay(alignment: .trailing) {
+                if showInspectorCapsule {
+                    inspectorCapsule
+                        .padding(.trailing, InspectorMetrics.capsuleRightInset)
+                        .transition(.offset(x: 26).combined(with: .opacity))
+                }
+            }
 
             Rectangle()
                 .fill(OneZipTheme.windowDivider)
                 .frame(height: 1)
 
             BrowserChromeFooter(model: model)
-                .frame(height: 94)
+                .frame(height: 58)
         }
         .background(OneZipTheme.windowBackground)
+        .onAppear {
+            syncInspectorState(maxWidth: maxInspectorWidth)
+        }
         .onChange(of: model.isInspectorVisible) { _, visible in
-            dividerDragStartWidth = nil
-            dividerClampedAtMinimum = false
-            isDraggingDivider = false
-            dividerHitMinimumOnce = false
-            let maxWidth = min(480, max(248, availableWidth - 560))
+            guard !isDraggingDivider else { return }
             if visible {
-                if pendingRestoreWidth > 248 {
-                    storedInspectorWidth = Double(min(pendingRestoreWidth, maxWidth))
-                } else {
-                    storedInspectorWidth = Double(
-                        min(max(CGFloat(storedInspectorWidth), 248), maxWidth)
-                    )
-                }
-                pendingRestoreWidth = 0
+                expandInspector(maxWidth: maxInspectorWidth)
+            } else {
+                collapseInspector()
+            }
+        }
+        .onChange(of: maxInspectorWidth) { _, newMax in
+            clampInspectorWidth(to: newMax)
+        }
+        .onDisappear {
+            cancelInspectorTasks()
+        }
+    }
+
+    private func inspectorArea(maxWidth: CGFloat) -> some View {
+        ZStack(alignment: .leading) {
+            if inspectorMounted {
+                ArchiveInspectorView(model: model)
+                    .frame(width: inspectorContentWidth)
+                    .opacity(inspectorContentVisible ? 1 : 0)
+                    .offset(x: inspectorContentVisible ? 0 : 24)
+            }
+        }
+        .frame(width: inspectorWidth, alignment: .leading)
+        .frame(maxHeight: .infinity)
+        .clipped()
+        .overlay(alignment: .leading) {
+            if inspectorMounted || isDraggingDivider {
+                inspectorResizeHandle(maxWidth: maxWidth)
+                    .offset(x: -InspectorMetrics.dividerHandleLeadingInset)
             }
         }
     }
 
-    private func inspectorResizeHandle(
-        currentWidth: CGFloat,
-        maxWidth: CGFloat
-    ) -> some View {
-        ZStack {
-            Rectangle()
-                .fill(
-                    isDraggingDivider
-                        ? OneZipTheme.accent
-                        : OneZipTheme.accent.opacity(isHoveringDivider ? 0.55 : 0)
+    private var inspectorCapsule: some View {
+        let width = isHoveringCapsule
+            ? InspectorMetrics.capsuleHoverWidth
+            : InspectorMetrics.capsuleSize.width
+        return Button {
+            model.isInspectorVisible = true
+        } label: {
+            Image(systemName: "chevron.left")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(OneZipTheme.accent)
+                .offset(x: isHoveringCapsule ? -2 : 0)
+                .frame(
+                    width: width,
+                    height: InspectorMetrics.capsuleSize.height
                 )
-                .frame(width: isDraggingDivider ? 2 : (isHoveringDivider ? 1.5 : 0))
+                .background {
+                    Capsule(style: .continuous)
+                        .fill(
+                            OneZipTheme.accent.opacity(
+                                isHoveringCapsule ? 0.24 : 0.13
+                            )
+                        )
+                }
+                .overlay {
+                    Capsule(style: .continuous)
+                        .stroke(OneZipTheme.accent.opacity(0.30), lineWidth: 1)
+                }
+                .shadow(color: Color.black.opacity(0.10), radius: 3, x: 0, y: 1)
+                .contentShape(Capsule(style: .continuous))
+                .animation(.easeOut(duration: 0.2), value: isHoveringCapsule)
+        }
+        .buttonStyle(InspectorCapsuleButtonStyle())
+        .onHover { hovering in
+            isHoveringCapsule = hovering
+        }
+        .help("显示详情")
+        .accessibilityLabel(Text("显示详情"))
+    }
+
+    private func inspectorResizeHandle(maxWidth: CGFloat) -> some View {
+        ZStack(alignment: .leading) {
+            Rectangle()
+                .fill(OneZipTheme.accent)
+                .frame(width: 2)
+                .padding(.leading, InspectorMetrics.dividerLineInset)
+                .opacity(isDraggingDivider ? 1 : (isHoveringDivider ? 0.55 : 0))
+                .animation(.easeOut(duration: 0.15), value: isHoveringDivider)
                 .frame(maxHeight: .infinity)
         }
-        .frame(width: 12)
+        .frame(width: InspectorMetrics.dividerHandleWidth, alignment: .leading)
         .frame(maxHeight: .infinity)
         .contentShape(Rectangle())
         .onHover { hovering in
@@ -212,7 +268,7 @@ struct MainWindowView: View {
             setDividerWindowMovable(!hovering && !isDraggingDivider)
             if hovering {
                 NSCursor.resizeLeftRight.set()
-            } else {
+            } else if !isDraggingDivider {
                 NSCursor.arrow.set()
             }
         }
@@ -221,15 +277,17 @@ struct MainWindowView: View {
                 .onChanged { value in
                     handleDividerDragChanged(
                         translation: value.translation.width,
-                        currentWidth: currentWidth,
                         maxWidth: maxWidth
                     )
                 }
-                .onEnded { _ in
-                    handleDividerDragEnded()
+                .onEnded { value in
+                    handleDividerDragEnded(
+                        translation: value.translation.width,
+                        maxWidth: maxWidth
+                    )
                 }
         )
-        .help("拖动调整详情面板宽度；再次拖过最小宽度可收起")
+        .help("拖动调整详情面板宽度；松手低于 120 可收起；双击恢复 312")
         .onDisappear {
             setDividerWindowMovable(true)
             if isHoveringDivider {
@@ -241,49 +299,41 @@ struct MainWindowView: View {
 
     private func handleDividerDragChanged(
         translation: CGFloat,
-        currentWidth: CGFloat,
         maxWidth: CGFloat
     ) {
         if dividerDragStartWidth == nil {
-            dividerDragStartWidth = currentWidth
+            cancelInspectorTasks()
+            dividerDragStartWidth = inspectorWidth
             isDraggingDivider = true
             setDividerWindowMovable(false)
             NSCursor.resizeLeftRight.set()
+            if !model.isInspectorVisible {
+                model.isInspectorVisible = true
+            }
         }
         guard let startWidth = dividerDragStartWidth else { return }
         let rawWidth = startWidth - translation
-
-        if rawWidth < 248 {
-            if dividerHitMinimumOnce {
-                collapseInspector()
-                return
-            }
-            if !dividerClampedAtMinimum {
-                dividerClampedAtMinimum = true
-                NSHapticFeedbackManager.defaultPerformer.perform(
-                    .alignment,
-                    performanceTime: .now
-                )
-            }
-            storedInspectorWidth = 248
-        } else {
-            dividerClampedAtMinimum = false
-            storedInspectorWidth = Double(min(max(rawWidth, 248), maxWidth))
-            if rawWidth > 248.5 {
-                dividerHitMinimumOnce = false
-            }
-            if storedInspectorWidth > 248.5 {
-                lastWideInspectorWidth = CGFloat(storedInspectorWidth)
-            }
+        let clamped = min(max(rawWidth, 0), maxWidth)
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            inspectorMounted = true
+            inspectorWidth = clamped
+            inspectorContentWidth = max(clamped, InspectorMetrics.minWidth)
+            inspectorContentVisible = true
+            showInspectorCapsule = false
         }
     }
 
-    private func handleDividerDragEnded() {
-        if dividerClampedAtMinimum {
-            dividerHitMinimumOnce = true
+    private func handleDividerDragEnded(
+        translation: CGFloat,
+        maxWidth: CGFloat
+    ) {
+        guard let startWidth = dividerDragStartWidth else {
+            isDraggingDivider = false
+            return
         }
         dividerDragStartWidth = nil
-        dividerClampedAtMinimum = false
         isDraggingDivider = false
         setDividerWindowMovable(!isHoveringDivider)
         if isHoveringDivider {
@@ -291,24 +341,193 @@ struct MainWindowView: View {
         } else {
             NSCursor.arrow.set()
         }
+
+        let width = inspectorWidth
+
+        if abs(translation) < 3 {
+            let now = Date()
+            if now.timeIntervalSince(lastDividerClickTime)
+                <= NSEvent.doubleClickInterval {
+                lastDividerClickTime = .distantPast
+                resetInspectorWidth(maxWidth: maxWidth)
+                return
+            }
+            lastDividerClickTime = now
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                inspectorWidth = startWidth
+                inspectorContentWidth = max(
+                    startWidth,
+                    InspectorMetrics.minWidth
+                )
+            }
+            return
+        }
+        lastDividerClickTime = .distantPast
+
+        if width < InspectorMetrics.collapseThreshold {
+            model.isInspectorVisible = false
+        } else if width < InspectorMetrics.minWidth {
+            let target = min(InspectorMetrics.minWidth, maxWidth)
+            storedInspectorWidth = Double(target)
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                inspectorContentWidth = target
+            }
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
+                inspectorWidth = target
+            }
+        } else {
+            storedInspectorWidth = Double(
+                min(max(width, InspectorMetrics.minWidth), maxWidth)
+            )
+        }
+    }
+
+    private func resetInspectorWidth(maxWidth: CGFloat) {
+        guard model.isInspectorVisible else { return }
+        let target = min(InspectorMetrics.defaultWidth, maxWidth)
+        storedInspectorWidth = Double(target)
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            inspectorContentWidth = target
+        }
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
+            inspectorWidth = target
+        }
+    }
+
+    private func syncInspectorState(maxWidth: CGFloat) {
+        cancelInspectorTasks()
+        let clampedStored = min(
+            max(CGFloat(storedInspectorWidth), InspectorMetrics.minWidth),
+            maxWidth
+        )
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            if model.isInspectorVisible {
+                inspectorMounted = true
+                inspectorContentWidth = clampedStored
+                inspectorContentVisible = true
+                inspectorWidth = clampedStored
+                showInspectorCapsule = false
+            } else {
+                inspectorMounted = false
+                inspectorContentWidth = clampedStored
+                inspectorContentVisible = false
+                inspectorWidth = 0
+                showInspectorCapsule = true
+            }
+        }
+    }
+
+    private func clampInspectorWidth(to maxWidth: CGFloat) {
+        guard inspectorMounted, !isDraggingDivider,
+              model.isInspectorVisible else { return }
+        let clamped = min(inspectorWidth, maxWidth)
+        guard abs(clamped - inspectorWidth) > 0.5 else { return }
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            inspectorWidth = clamped
+            inspectorContentWidth = clamped
+        }
     }
 
     private func collapseInspector() {
-        if let startWidth = dividerDragStartWidth, startWidth > 248 {
-            pendingRestoreWidth = startWidth
-        } else if lastWideInspectorWidth > 248 {
-            pendingRestoreWidth = lastWideInspectorWidth
-        }
-        withAnimation(.easeInOut(duration: 0.18)) {
-            model.isInspectorVisible = false
-        }
-        dividerDragStartWidth = nil
-        dividerClampedAtMinimum = false
-        dividerHitMinimumOnce = false
-        isDraggingDivider = false
+        cancelInspectorTasks()
         isHoveringDivider = false
         setDividerWindowMovable(true)
         NSCursor.arrow.set()
+        guard inspectorMounted else {
+            revealInspectorCapsule()
+            return
+        }
+        let layoutWidth = max(inspectorWidth, InspectorMetrics.minWidth)
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            inspectorContentWidth = layoutWidth
+        }
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
+            inspectorContentVisible = false
+        }
+        withAnimation(
+            reduceMotion
+                ? nil
+                : .timingCurve(0.32, 0.72, 0, 1, duration: 0.36)
+        ) {
+            inspectorWidth = 0
+        }
+        if reduceMotion {
+            inspectorMounted = false
+            revealInspectorCapsule()
+            return
+        }
+        collapseFinishTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            guard !Task.isCancelled, !model.isInspectorVisible else { return }
+            inspectorMounted = false
+        }
+        revealInspectorCapsule()
+    }
+
+    private func revealInspectorCapsule() {
+        capsuleRevealTask?.cancel()
+        capsuleRevealTask = nil
+        guard !reduceMotion else {
+            showInspectorCapsule = true
+            return
+        }
+        capsuleRevealTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 220_000_000)
+            guard !Task.isCancelled, !model.isInspectorVisible else { return }
+            withAnimation(.spring(response: 0.4, dampingFraction: 0.7)) {
+                showInspectorCapsule = true
+            }
+        }
+    }
+
+    private func expandInspector(maxWidth: CGFloat) {
+        cancelInspectorTasks()
+        isHoveringDivider = false
+        setDividerWindowMovable(true)
+        NSCursor.arrow.set()
+        let target = min(InspectorMetrics.defaultWidth, maxWidth)
+        storedInspectorWidth = Double(target)
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            inspectorMounted = true
+            inspectorContentWidth = target
+        }
+        guard !reduceMotion else {
+            inspectorContentVisible = true
+            inspectorWidth = target
+            showInspectorCapsule = false
+            return
+        }
+        inspectorContentVisible = false
+        withAnimation(.easeOut(duration: 0.14)) {
+            showInspectorCapsule = false
+        }
+        withAnimation(.timingCurve(0.32, 0.72, 0, 1, duration: 0.36)) {
+            inspectorWidth = target
+        }
+        withAnimation(.easeOut(duration: 0.26).delay(0.08)) {
+            inspectorContentVisible = true
+        }
+    }
+
+    private func cancelInspectorTasks() {
+        capsuleRevealTask?.cancel()
+        capsuleRevealTask = nil
+        collapseFinishTask?.cancel()
+        collapseFinishTask = nil
     }
 
     private func setDividerWindowMovable(_ movable: Bool) {
@@ -378,6 +597,34 @@ private struct ExternalFileDropDelegate: DropDelegate {
         isTargeted = false
         handle(info.itemProviders(for: [UTType.fileURL.identifier]))
         return true
+    }
+}
+
+private enum InspectorMetrics {
+    static let defaultWidth: CGFloat = 312
+    static let minWidth: CGFloat = 240
+    static let maxWidth: CGFloat = 420
+    static let collapseThreshold: CGFloat = 120
+    /// 拖动热区 16pt：分隔线往左 4pt、往右 12pt（面板自身有 12pt 左内边距，右侧热区落在留白里）。
+    static let dividerHandleWidth: CGFloat = 16
+    static let dividerHandleLeadingInset: CGFloat = 4
+    /// 热区左缘到 2px 悬停/拖动线的距离（线以分隔线为中心：4 - 1 = 3）。
+    static let dividerLineInset: CGFloat = 3
+    static let capsuleSize = CGSize(width: 16, height: 64)
+    static let capsuleHoverWidth: CGFloat = 22
+    static let capsuleRightInset: CGFloat = 4
+}
+
+private struct InspectorCapsuleButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .overlay {
+                if configuration.isPressed {
+                    Capsule(style: .continuous)
+                        .fill(Color.black.opacity(0.08))
+                        .allowsHitTesting(false)
+                }
+            }
     }
 }
 
