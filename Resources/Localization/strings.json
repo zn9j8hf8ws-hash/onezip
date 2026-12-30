@@ -691,6 +691,7 @@
     "文件数": "Files",
     "文件正在准备": "File Is Being Prepared",
     "文件详情": "File details",
+    "文件夹详情": "Folder details",
     "文件超过预览上限（%@），不会走快速预览。可右键“打开”或在解压后用其他应用查看。": "File exceeds the preview limit (%@), so Quick Look will not be used. Right-click “Open” or use another app after extraction.",
     "文件超过预览上限（%@），未生成预览。": "File exceeds the preview limit (%@); no preview was generated.",
     "文件过大，未打开预览": "File Too Large for Preview",

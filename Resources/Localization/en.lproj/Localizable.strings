@@ -659,6 +659,7 @@
 "文件名过长（超过 255 字符）" = "File name too long (over 255 characters)";
 "文件名预览" = "File Name Preview";
 "文件夹" = "Folder";
+"文件夹详情" = "Folder details";
 "文件夹将创建在当前目录中。" = "The folder will be created in the current directory.";
 "文件夹已存在" = "Folder Already Exists";
 "文件夹空白处" = "Empty Folder Area";

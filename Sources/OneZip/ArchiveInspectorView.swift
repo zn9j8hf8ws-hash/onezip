@@ -11,7 +11,7 @@ struct ArchiveInspectorView: View {
     private var panelTitle: String {
         switch model.selection.count {
         case 0: return "压缩包详情"
-        case 1: return "文件详情"
+        case 1: return model.selectedEntries.first?.isDirectory == true ? "文件夹详情" : "文件详情"
         default: return "所选内容"
         }
     }
@@ -110,7 +110,7 @@ struct ArchiveInspectorView: View {
                 value: archive.isEncrypted ? "是（\(archive.encryptedCount) 项）" : "否"
             )
             rowDivider
-            InspectorInfoRow(title: "修改日期", value: fileModifiedText(of: archive.url))
+            InspectorInfoRow(title: "修改日期", value: fileModifiedText(of: archive.url), wraps: true)
             rowDivider
             InspectorInfoRow(
                 title: "位置",
@@ -380,7 +380,7 @@ private struct ItemDetailSection: View {
             rows.append(DetailRow(title: "大小", value: sizeText))
         }
 
-        rows.append(DetailRow(title: "修改日期", value: modifiedDateText))
+        rows.append(DetailRow(title: "修改日期", value: modifiedDateText, wraps: true))
         rows.append(DetailRow(title: "所在位置", value: locationText, wraps: true))
         return rows
     }
@@ -401,7 +401,7 @@ private struct ItemDetailSection: View {
     private var folderCountText: String {
         if isLoadingMetadata { return "统计中…" }
         guard let count = metadata.folderFileCount else { return "未知" }
-        return count == 0 ? "0 个文件" : "共 \(count) 个文件"
+        return "共 \(count) 项"
     }
 
     private var folderSizeText: String {
