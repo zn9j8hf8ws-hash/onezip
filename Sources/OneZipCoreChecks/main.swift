@@ -834,6 +834,55 @@ with zipfile.ZipFile(sys.argv[1], "w") as z:
     try expect(roMode == 0o555, "目录最终权限未恢复为 ZIP 中记录的 0555")
     try? fileManager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: roDirURL.path)
 
+    // 回归：7zz 路径（关闭原生并行 / TAR）遇到仅大小写不同的同名条目，不能静默丢文件。
+    let case7zzZIP = root.appendingPathComponent("case-7zz.zip")
+    try runPython("""
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1], "w", zipfile.ZIP_DEFLATED) as z:
+    z.writestr("CaseTest.txt", "UPPER_CONTENT_111")
+    z.writestr("casetest.txt", "lower_content_222")
+""", [case7zzZIP.path])
+    let case7zzDest = root.appendingPathComponent("case-7zz-out", isDirectory: true)
+    try await engine.extract(
+        ExtractionRequest(archiveURL: case7zzZIP, destinationURL: case7zzDest, parallelZIP: false)
+    )
+    let case7zzFiles = try fileManager.contentsOfDirectory(atPath: case7zzDest.path)
+    let case7zzContents = Set(try case7zzFiles.map {
+        try String(contentsOf: case7zzDest.appendingPathComponent($0), encoding: .utf8)
+    })
+    try expect(
+        case7zzContents == Set(["UPPER_CONTENT_111", "lower_content_222"]),
+        "7zz 路径大小写同名文件被覆盖（实际：\(case7zzFiles)）"
+    )
+
+    let caseTar = root.appendingPathComponent("case-collision.tar")
+    try runPython("""
+import sys, tarfile, io
+with tarfile.open(sys.argv[1], "w") as t:
+    for name, data in [("Docs/A.txt", b"UPPER_TAR"), ("docs/a.txt", b"lower_tar")]:
+        info = tarfile.TarInfo(name)
+        info.size = len(data)
+        t.addfile(info, io.BytesIO(data))
+""", [caseTar.path])
+    let caseTarDest = root.appendingPathComponent("case-tar-out", isDirectory: true)
+    try await engine.extract(ExtractionRequest(archiveURL: caseTar, destinationURL: caseTarDest))
+    var caseTarContents: [String] = []
+    if let enumerator = fileManager.enumerator(
+        at: caseTarDest,
+        includingPropertiesForKeys: [.isRegularFileKey],
+        options: []
+    ) {
+        for case let url as URL in enumerator {
+            if (try? url.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true {
+                caseTarContents.append(try String(contentsOf: url, encoding: .utf8))
+            }
+        }
+    }
+    try expect(
+        Set(caseTarContents) == Set(["UPPER_TAR", "lower_tar"]),
+        "TAR 经 7zz 解压时大小写同名文件被覆盖（实际：\(caseTarContents)）"
+    )
+
     // A 修复回归：原生解压中途失败必须清掉自己已写的改名副本与半成品，不能把孤儿文件留给回退。
     let failAfterWriteZIP = root.appendingPathComponent("fail-after-write.zip")
     try runPython("""

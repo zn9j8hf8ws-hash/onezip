@@ -446,6 +446,15 @@ public final class ArchiveEngine: @unchecked Sendable {
             "x", "-y", "-bb1", "-bsp1", "-bso1", "-sccUTF-8",
             "-o\(request.destinationURL.path)"
         ]
+        if await hasCaseInsensitiveCollision(
+            archiveURL: effectiveArchiveURL,
+            password: request.password
+        ) {
+            // 7zz 在大小写不敏感的 APFS 上会直接覆盖仅大小写不同的同名条目；
+            // -aou 让后解出的同名条目自动加序号，避免静默少文件。
+            arguments.append("-aou")
+            OneZipDiagnostics.log("engine", "extract collision guard enabled (7zz -aou)")
+        }
         let effectiveSelection: [String]
         if isZIP(request.archiveURL), !request.selectedPaths.isEmpty {
             effectiveSelection = await mapZIPSelectionToRawPaths(
@@ -1770,9 +1779,16 @@ public final class ArchiveEngine: @unchecked Sendable {
             withIntermediateDirectories: true
         )
 
+        let hasCollision = await hasCaseInsensitiveCollision(
+            archiveURL: request.archiveURL,
+            password: request.password
+        )
         var arguments = [
-            "-q", "-f", "-D", "-nr",
+            "-q", hasCollision ? "-r" : "-f", "-D", "-nr",
         ]
+        if hasCollision {
+            OneZipDiagnostics.log("engine", "extract collision guard enabled (unar -r)")
+        }
         if let encoding = request.legacyEncoding {
             arguments.append(contentsOf: ["-e", encoding])
         }
@@ -1800,6 +1816,31 @@ public final class ArchiveEngine: @unchecked Sendable {
             normalizeExtractedBackslashPaths(in: request.destinationURL)
         }
         removeExcludedPaths(request.excludedPaths, in: request.destinationURL)
+    }
+
+    /// 解压前检查压缩包内是否有仅大小写不同（或文件/目录同名）的条目。
+    /// 返回 true 时调用方需打开 7zz 的 -aou 或 unar 的 -r，避免在大小写不敏感的磁盘上互相覆盖。
+    private func hasCaseInsensitiveCollision(
+        archiveURL: URL,
+        password: String?
+    ) async -> Bool {
+        guard let contents = try? await list(archiveURL: archiveURL, password: password) else {
+            return false
+        }
+        var filePaths: [String: String] = [:]
+        var directoryKeys: Set<String> = []
+        for entry in contents.entries {
+            let key = ArchivePathValidator.collisionKey(entry.path)
+            if entry.isDirectory {
+                if filePaths[key] != nil { return true }
+                directoryKeys.insert(key)
+            } else {
+                if let existing = filePaths[key], existing != entry.path { return true }
+                if directoryKeys.contains(key) { return true }
+                filePaths[key] = entry.path
+            }
+        }
+        return false
     }
 
     /// J9/F15：检测稀疏 TAR 标记（PAX GNU.sparse / 旧 GNUSparseFile），交给系统 bsdtar 正确还原稀疏文件。

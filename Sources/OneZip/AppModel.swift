@@ -61,6 +61,7 @@ struct AppAlert: Identifiable {
     let message: String
     var details: String? = nil
     var confirmTitle = "确定"
+    var confirmAction: (() -> Void)? = nil
     var secondaryTitle: String? = nil
     var secondaryAction: (() -> Void)? = nil
 
@@ -69,6 +70,7 @@ struct AppAlert: Identifiable {
         message: String,
         details: String? = nil,
         confirmTitle: String = "确定",
+        confirmAction: (() -> Void)? = nil,
         secondaryTitle: String? = nil,
         secondaryAction: (() -> Void)? = nil
     ) {
@@ -81,6 +83,7 @@ struct AppAlert: Identifiable {
                 .joined(separator: "\n")
         }
         self.confirmTitle = L(confirmTitle)
+        self.confirmAction = confirmAction
         self.secondaryTitle = secondaryTitle.map { L($0) }
         self.secondaryAction = secondaryAction
     }
@@ -417,8 +420,11 @@ final class AppModel: ObservableObject {
     private var progressTaskIDs: [UUID] = []
     private var previewTask: Task<Void, Never>?
     private var previewPreparationTask: Task<Void, Never>?
-    private var sessionPassword: String?
+    @Published private var sessionPassword: String?
     private var sessionPasswordArchivePath: String?
+    var isCurrentArchiveLocked: Bool {
+        archive?.isEncrypted == true && sessionPassword == nil
+    }
     private let fileManager = FileManager.default
     private var cacheWriteCount = 0
 
@@ -2067,8 +2073,113 @@ final class AppModel: ObservableObject {
         alert = AppAlert(title: reason.title, message: reason.message)
     }
 
+    private func presentEncryptedUnlockPrompt(
+        message: String = "此压缩包已加密，请先输入密码解锁后再继续。",
+        completion: (() -> Void)? = nil
+    ) {
+        alert = AppAlert(
+            title: "压缩包已加密",
+            message: message,
+            confirmTitle: "输入密码",
+            confirmAction: { [weak self] in
+                self?.unlockCurrentArchive(completion: completion)
+            },
+            secondaryTitle: "取消"
+        )
+    }
+
+    private var isArchiveFullyLocked: Bool {
+        archive?.isEncrypted == true && sessionPassword == nil
+    }
+
+    func unlockCurrentArchive(completion: (() -> Void)? = nil) {
+        guard let archive, archive.isEncrypted, sessionPassword == nil else {
+            completion?()
+            return
+        }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            guard await self.promptAndValidatePassword(for: archive) else { return }
+            guard self.archive?.url == archive.url else { return }
+            completion?()
+        }
+    }
+
+    private func promptAndValidatePassword(for archive: ArchiveContents) async -> Bool {
+        let message = "请输入“\(archive.url.lastPathComponent)”的密码。"
+        var title = "需要密码"
+        while true {
+            guard let password = PasswordPrompt.request(
+                title: title,
+                message: message,
+                preferredName: archive.url.lastPathComponent
+            ) else {
+                return false
+            }
+            guard await validateArchivePassword(password, for: archive) else {
+                title = "密码错误"
+                continue
+            }
+            sessionPassword = password
+            sessionPasswordArchivePath = archive.url.standardizedFileURL.path
+            rememberPassword(password, for: archive.url)
+            return true
+        }
+    }
+
+    /// 用小文件试解压验证密码，避免把错误密码当成已解锁状态保存下来。
+    private func validateArchivePassword(
+        _ password: String,
+        for archive: ArchiveContents
+    ) async -> Bool {
+        let probeLimit: Int64 = 32 * 1024 * 1024
+        let smallFiles = archive.entries.filter {
+            !$0.isDirectory && $0.size > 0 && $0.size <= probeLimit
+        }
+        let encryptedFiles = smallFiles.filter(\.isEncrypted)
+        let probe = (encryptedFiles.isEmpty ? smallFiles : encryptedFiles)
+            .min { $0.size < $1.size }
+        if let probe {
+            let temp = fileManager.temporaryDirectory
+                .appendingPathComponent("OneZipUnlock-\(UUID().uuidString)", isDirectory: true)
+            try? fileManager.createDirectory(at: temp, withIntermediateDirectories: true)
+            defer { try? fileManager.removeItem(at: temp) }
+            do {
+                try await engine.extract(
+                    ExtractionRequest(
+                        archiveURL: archive.url,
+                        destinationURL: temp,
+                        selectedPaths: [probe.path],
+                        legacyEncoding: archive.legacyEncoding,
+                        password: password
+                    )
+                )
+                return true
+            } catch let error as ArchiveError where error == .wrongPassword || error == .passwordRequired {
+                return false
+            } catch {
+                // 非密码类错误不当作密码错误，交给后续实际操作反馈。
+                return true
+            }
+        }
+        do {
+            _ = try await engine.list(archiveURL: archive.url, password: password)
+            return true
+        } catch let error as ArchiveError where error == .wrongPassword || error == .passwordRequired {
+            return false
+        } catch {
+            return true
+        }
+    }
+
     func preview(_ entry: ArchiveEntry) {
         guard !entry.isDirectory, let archive else { return }
+        if !(isIndexing && !isArchiveFullyIndexed), isArchiveFullyLocked {
+            presentEncryptedUnlockPrompt { [weak self] in
+                self?.preview(entry)
+            }
+            return
+        }
         if let reason = previewBlockedReason(for: entry, in: archive) {
             presentPreviewBlocked(reason)
             return
@@ -2086,16 +2197,6 @@ final class AppModel: ObservableObject {
             isPreparingPreview = true
             defer { isPreparingPreview = false }
             do {
-                if let url = try await preparePreviewFile(
-                    entry: entry,
-                    archive: archive,
-                    allowPasswordPrompt: false
-                ) {
-                    if !QuickLookCoordinator.shared.preview(url: url) {
-                        alert = AppAlert(title: "无法打开快速预览", message: "系统快速预览不可用。可右键选择“在访达中显示临时文件”或“打开”。")
-                    }
-                    return
-                }
                 guard let url = try await preparePreviewFile(
                     entry: entry,
                     archive: archive,
@@ -2190,6 +2291,12 @@ final class AppModel: ObservableObject {
 
     func revealTemporaryFile(for entry: ArchiveEntry) {
         guard !entry.isDirectory, let archive else { return }
+        if !(isIndexing && !isArchiveFullyIndexed), isArchiveFullyLocked {
+            presentEncryptedUnlockPrompt { [weak self] in
+                self?.revealTemporaryFile(for: entry)
+            }
+            return
+        }
         if let reason = previewBlockedReason(for: entry, in: archive, checkKindAndSize: false) {
             presentPreviewBlocked(reason)
             return
@@ -2286,6 +2393,12 @@ final class AppModel: ObservableObject {
 
     func openEntryExternally(_ entry: ArchiveEntry) {
         guard !entry.isDirectory, let archive else { return }
+        if !(isIndexing && !isArchiveFullyIndexed), isArchiveFullyLocked {
+            presentEncryptedUnlockPrompt { [weak self] in
+                self?.openEntryExternally(entry)
+            }
+            return
+        }
         if let reason = previewBlockedReason(for: entry, in: archive, checkKindAndSize: false) {
             presentPreviewBlocked(reason)
             return
@@ -2332,7 +2445,7 @@ final class AppModel: ObservableObject {
         alert = AppAlert(
             title: "文件正在准备",
             message: archive.isEncrypted && sessionPassword == nil
-                ? "请先按空格预览并输入密码，然后再拖动文件。"
+                ? "请先输入压缩包密码解锁后再拖动文件。"
                 : "请稍等片刻后重新拖动。"
         )
         return NSItemProvider()
@@ -2388,10 +2501,7 @@ final class AppModel: ObservableObject {
             return nil
         }
         guard !archive.isEncrypted || sessionPassword != nil else {
-            presentDragPreparationFailure(
-                title: "需要密码",
-                message: "请先按空格预览并输入密码，然后再拖动文件。"
-            )
+            presentEncryptedUnlockPrompt(message: "拖动前需要先输入密码解锁压缩包，解锁后请重新拖动文件。")
             return nil
         }
         cleanupSendStagingIfNeeded()
@@ -2470,7 +2580,7 @@ final class AppModel: ObservableObject {
             case .passwordRequired:
                 presentDragPreparationFailure(
                     title: "需要密码",
-                    message: "请先按空格预览并输入密码，然后再拖动文件。"
+                    message: "请先输入压缩包密码解锁后再拖动文件。"
                 )
             case .wrongPassword:
                 presentDragPreparationFailure(
@@ -2631,7 +2741,7 @@ final class AppModel: ObservableObject {
             return HoverPreviewData(
                 title: entry.displayName,
                 path: entry.displayPath,
-                message: "加密文件需要先解锁压缩包后才能预览。",
+                message: "加密文件需要先输入密码解锁（按空格预览或点击预览按钮），解锁后才能悬浮预览。",
                 isEncryptedPreview: true,
                 isIndexing: indexing
             )
@@ -5521,22 +5631,30 @@ final class AppModel: ObservableObject {
         guard !(isIndexing && !isArchiveFullyIndexed) else {
             throw ArchiveError.failed("正在建立文件索引，暂时不能预览、拖出或打开。")
         }
+        var enteredPassword: String?
         for attempt in 0..<3 {
             do {
-                return try await extractToCache(
+                let directory = try await extractToCache(
                     entry: entry,
                     archive: archive,
                     purpose: purpose
                 )
+                if let enteredPassword {
+                    rememberPassword(enteredPassword, for: archive.url)
+                }
+                return directory
             } catch let error as ArchiveError {
-                guard (error == .passwordRequired || error == .wrongPassword),
-                      attempt < 2,
-                      let password = PasswordPrompt.request(
-                          title: error == .wrongPassword ? "密码错误" : "需要密码",
-                          message: "请输入“\(archive.url.lastPathComponent)”的密码。"
-                      ) else {
+                guard error == .passwordRequired || error == .wrongPassword,
+                      attempt < 2 else {
                     throw error
                 }
+                guard let password = PasswordPrompt.request(
+                    title: error == .wrongPassword ? "密码错误" : "需要密码",
+                    message: "请输入“\(archive.url.lastPathComponent)”的密码。"
+                ) else {
+                    throw ArchiveError.cancelled
+                }
+                enteredPassword = password
                 sessionPassword = password
                 sessionPasswordArchivePath = archive.url.standardizedFileURL.path
             }
@@ -6446,8 +6564,11 @@ final class AppModel: ObservableObject {
         trimOldest(thumbnails, untilTotalAtMost: thumbnailLimit)
 
         let allFiles = cacheFiles(in: cacheRoot)
+        let sendStagingPrefix = sendStagingRoot.path + "/"
         let nonThumbnailFiles = allFiles.filter {
             !$0.path.hasPrefix(thumbnailDirectory.path + "/")
+                // 拖拽暂存有自己的 1 小时 TTL 和 2GB 容量清理，不能被通用 512MB 缓存裁剪提前删文件。
+                && !$0.path.hasPrefix(sendStagingPrefix)
         }
         let thumbnailBytes = cacheFiles(in: thumbnailDirectory)
             .reduce(Int64(0)) { $0 + cacheFileSize($1) }
@@ -6653,21 +6774,47 @@ enum PasswordPrompt {
         alert.window.initialFirstResponder = view.focusField
         alert.window.setContentSize(NSSize(width: 430, height: 0))
         NSApp.activate(ignoringOtherApps: true)
-        let response = alert.runModal()
         defer { accessory = nil }
-        if view.openPasswordBookRequested {
-            DispatchQueue.main.async {
-                NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
+        while true {
+            let response = alert.runModal()
+            if view.openPasswordBookRequested {
+                DispatchQueue.main.async {
+                    NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
+                }
             }
+            guard response == .alertFirstButtonReturn else { return nil }
+            let password = view.password
+            if password.isEmpty {
+                presentPasswordPromptError(
+                    title: "密码不能为空",
+                    message: "请输入密码后再继续，或点击“取消”。"
+                )
+                alert.window.initialFirstResponder = view.focusField
+                continue
+            }
+            if requireConfirmation, password != view.confirmPassword {
+                presentPasswordPromptError(
+                    title: "两次输入的密码不一致",
+                    message: "请重新输入两次相同的密码，或点击“取消”。"
+                )
+                alert.window.initialFirstResponder = view.focusField
+                continue
+            }
+            if let preferredName, view.saveToPasswordBook {
+                PackagingPasswordBookStore.shared.add(name: preferredName, password: password)
+            }
+            return password
         }
-        guard response == .alertFirstButtonReturn else { return nil }
-        let password = view.password
-        guard !password.isEmpty else { return nil }
-        if requireConfirmation, password != view.confirmPassword { return nil }
-        if let preferredName, view.saveToPasswordBook {
-            PackagingPasswordBookStore.shared.add(name: preferredName, password: password)
-        }
-        return password
+    }
+
+    private static func presentPasswordPromptError(title: String, message: String) {
+        let warn = NSAlert()
+        warn.alertStyle = .warning
+        warn.messageText = L(title)
+        warn.informativeText = L(message)
+        warn.addButton(withTitle: L("好"))
+        NSApp.activate(ignoringOtherApps: true)
+        warn.runModal()
     }
 }
 

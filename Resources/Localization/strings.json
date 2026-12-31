@@ -1321,6 +1321,17 @@
     "（空文件）": "(Empty File)",
     "）”修改": "” edited",
     "，匹配 %lld 条": ", %lld matching",
-    "，已选 %lld 条": ", %lld selected"
+    "，已选 %lld 条": ", %lld selected",
+    "密码不能为空": "Password cannot be empty",
+    "两次输入的密码不一致": "Passwords do not match",
+    "请输入密码后再继续，或点击“取消”。": "Enter a password to continue, or click Cancel.",
+    "请重新输入两次相同的密码，或点击“取消”。": "Enter the same password twice, or click Cancel.",
+    "输入密码": "Enter Password",
+    "此压缩包已加密，请先输入密码解锁后再继续。": "This archive is encrypted. Enter the password to unlock it before continuing.",
+    "拖动前需要先输入密码解锁压缩包，解锁后请重新拖动文件。": "Enter the password to unlock the archive before dragging, then drag the file again.",
+    "点击输入密码解锁": "Click to enter the password and unlock",
+    "已解锁": "Unlocked",
+    "加密文件需要先输入密码解锁（按空格预览或点击预览按钮），解锁后才能悬浮预览。": "Encrypted files require unlocking with the password (press Space to preview or click Preview) before hover preview.",
+    "请先输入压缩包密码解锁后再拖动文件。": "Enter the archive password to unlock it before dragging the file."
   }
 }

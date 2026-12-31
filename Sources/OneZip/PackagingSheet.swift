@@ -624,6 +624,25 @@ struct PackagingSheet: View {
         let chosenPresetIcon = selectedPreset?.icon ?? "archivebox.fill"
         let chosenPresetColor = selectedPreset?.color ?? "blue"
 
+        let password: String?
+        if finalSettings.passwordSource == .none {
+            password = nil
+        } else {
+            guard let resolved = resolvePassword(for: finalSettings) else {
+                return
+            }
+            password = resolved
+        }
+        if finalSettings.format == .zip,
+           (password ?? "").unicodeScalars.contains(where: { !$0.isASCII }) {
+            model.alert = AppAlert(
+                title: "ZIP 密码不支持中文或非 ASCII 字符",
+                message: "请改用英文、数字或英文符号，或把格式切换为 7Z。"
+            )
+            return
+        }
+
+        // 密码确认通过后再保存预设，避免在密码弹窗点取消或输入不合法时已经把预设写入。
         switch saveMode {
         case .overwrite:
             if let preset = selectedPreset {
@@ -645,24 +664,6 @@ struct PackagingSheet: View {
             PresetSecretStore.save(fixedPasswordDraft, for: newPreset.id)
         case .once:
             break
-        }
-
-        let password: String?
-        if finalSettings.passwordSource == .none {
-            password = nil
-        } else {
-            guard let resolved = resolvePassword(for: finalSettings) else {
-                return
-            }
-            password = resolved
-        }
-        if finalSettings.format == .zip,
-           (password ?? "").unicodeScalars.contains(where: { !$0.isASCII }) {
-            model.alert = AppAlert(
-                title: "ZIP 密码不支持中文或非 ASCII 字符",
-                message: "请改用英文、数字或英文符号，或把格式切换为 7Z。"
-            )
-            return
         }
 
         var actions: [String: String] = [:]

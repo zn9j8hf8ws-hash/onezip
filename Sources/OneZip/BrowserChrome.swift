@@ -52,10 +52,17 @@ struct BrowserChromeHeader: View {
                     .truncationMode(.middle)
 
                 if model.archive?.isEncrypted == true {
-                    Image(systemName: "lock.fill")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.orange)
-                        .help("已加密")
+                    Button {
+                        model.unlockCurrentArchive()
+                    } label: {
+                        Image(systemName: model.isCurrentArchiveLocked ? "lock.fill" : "lock.open.fill")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(model.isCurrentArchiveLocked ? .orange : .green)
+                            .frame(width: 22, height: 22)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(model.isCurrentArchiveLocked ? "点击输入密码解锁" : "已解锁")
                 }
                 if model.isDraftArchive {
                     Text("待创建")

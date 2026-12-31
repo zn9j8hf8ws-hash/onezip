@@ -28,7 +28,10 @@ struct OneZipAlertOverlay: View {
                 }
 
                 HStack {
-                    Button(alert.confirmTitle, action: dismiss)
+                    Button(alert.confirmTitle) {
+                        dismiss()
+                        alert.confirmAction?()
+                    }
                         .buttonStyle(.borderedProminent)
                         .keyboardShortcut(.defaultAction)
                     if let secondaryTitle = alert.secondaryTitle,

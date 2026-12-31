@@ -152,6 +152,7 @@ final class UpdateChecker: NSObject, ObservableObject {
     private static let lastCheckKey = "updateLastCheckAt"
     private static let lastNotifiedKey = "updateLastNotifiedVersion"
     private static let sevenDays: TimeInterval = 7 * 24 * 60 * 60
+    private static let failureRetryInterval: TimeInterval = 30 * 60
 
     let currentVersion: String
 
@@ -171,6 +172,8 @@ final class UpdateChecker: NSObject, ObservableObject {
     private var stagedAppURL: URL?
     private var readySessionDir: URL?
     private var pendingAboutRequest = false
+    private var retryDate: Date?
+    private var automaticFailureAlertShown = false
 
     override init() {
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.0"
@@ -258,7 +261,16 @@ final class UpdateChecker: NSObject, ObservableObject {
     // MARK: - Check for updates
 
     private func checkIfDue() {
-        if let last = lastCheckDate, Date().timeIntervalSince(last) < Self.sevenDays {
+        let now = Date()
+        if let retryDate {
+            if now < retryDate {
+                scheduleNextAutomaticCheck()
+                return
+            }
+            performCheck(isAutomatic: true)
+            return
+        }
+        if let last = lastCheckDate, now.timeIntervalSince(last) < Self.sevenDays {
             scheduleNextAutomaticCheck()
             return
         }
@@ -267,9 +279,12 @@ final class UpdateChecker: NSObject, ObservableObject {
 
     private func scheduleNextAutomaticCheck() {
         dueTimer?.invalidate()
+        let now = Date()
         let interval: TimeInterval
-        if let last = lastCheckDate {
-            interval = max(60, Self.sevenDays - Date().timeIntervalSince(last))
+        if let retryDate {
+            interval = max(1, retryDate.timeIntervalSince(now))
+        } else if let last = lastCheckDate {
+            interval = max(60, Self.sevenDays - now.timeIntervalSince(last))
         } else {
             interval = Self.sevenDays
         }
@@ -302,40 +317,35 @@ final class UpdateChecker: NSObject, ObservableObject {
     private func handleCheckResponse(data: Data?, response: URLResponse?, error: Error?, automatic: Bool) {
         checkSession = nil
         let now = Date()
-        lastCheckDate = now
-        UserDefaults.standard.set(now.timeIntervalSince1970, forKey: Self.lastCheckKey)
 
         if let error {
-            lastCheckSucceeded = false
             let message = Self.isConnectivityError(error)
                 ? L("请检查联网状态环境，目前网络不支持GitHub连接")
                 : LF("检查更新失败：%@", error.localizedDescription)
-            phase = .failed(message)
-            scheduleNextAutomaticCheck()
-            presentFailureAlert(message)
+            failCheck(message, automatic: automatic)
             return
         }
         guard let http = response as? HTTPURLResponse else {
-            failCheck(L("检查更新失败：无法读取 GitHub 返回的数据。"))
+            failCheck(L("检查更新失败：无法读取 GitHub 返回的数据。"), automatic: automatic)
             return
         }
         guard http.statusCode == 200 else {
-            failCheck(LF("检查更新失败：GitHub 返回错误（HTTP %lld）。", Int64(http.statusCode)))
+            failCheck(LF("检查更新失败：GitHub 返回错误（HTTP %lld）。", Int64(http.statusCode)), automatic: automatic)
             return
         }
         guard let data else {
-            failCheck(L("检查更新失败：无法读取 GitHub 返回的数据。"))
+            failCheck(L("检查更新失败：无法读取 GitHub 返回的数据。"), automatic: automatic)
             return
         }
         do {
             let decoded = try JSONDecoder().decode(GitHubReleaseResponse.self, from: data)
             guard !(decoded.draft ?? false), !(decoded.prerelease ?? false) else {
-                failCheck(L("检查更新失败：无法读取 GitHub 返回的数据。"))
+                failCheck(L("检查更新失败：无法读取 GitHub 返回的数据。"), automatic: automatic)
                 return
             }
             let version = Self.versionString(decoded.tag_name)
             guard !version.isEmpty, let htmlURL = URL(string: decoded.html_url) else {
-                failCheck(L("检查更新失败：无法读取 GitHub 返回的数据。"))
+                failCheck(L("检查更新失败：无法读取 GitHub 返回的数据。"), automatic: automatic)
                 return
             }
             let asset = Self.pickAsset(decoded.assets ?? [], version: version)
@@ -349,6 +359,11 @@ final class UpdateChecker: NSObject, ObservableObject {
                 digest: asset?.digest
             )
             lastCheckSucceeded = true
+            retryDate = nil
+            automaticFailureAlertShown = false
+            // 只有真正拿到 GitHub 的有效响应才记录检查时间，失败不占用 7 天自动检查间隔。
+            lastCheckDate = now
+            UserDefaults.standard.set(now.timeIntervalSince1970, forKey: Self.lastCheckKey)
             if Self.compareVersions(version, currentVersion) > 0 {
                 latestRelease = release
                 phase = .available(release)
@@ -362,15 +377,22 @@ final class UpdateChecker: NSObject, ObservableObject {
             }
             scheduleNextAutomaticCheck()
         } catch {
-            failCheck(L("检查更新失败：无法读取 GitHub 返回的数据。"))
+            failCheck(L("检查更新失败：无法读取 GitHub 返回的数据。"), automatic: automatic)
         }
     }
 
-    private func failCheck(_ message: String) {
+    private func failCheck(_ message: String, automatic: Bool) {
         lastCheckSucceeded = false
         phase = .failed(message)
+        if automatic {
+            // 自动检查失败不写 updateLastCheckAt：下次启动会立刻重试，本次运行 30 分钟后再静默重试。
+            retryDate = Date().addingTimeInterval(Self.failureRetryInterval)
+        }
         scheduleNextAutomaticCheck()
-        presentFailureAlert(message)
+        if !automatic || !automaticFailureAlertShown {
+            if automatic { automaticFailureAlertShown = true }
+            presentFailureAlert(message)
+        }
     }
 
     private func presentFailureAlert(_ message: String) {
