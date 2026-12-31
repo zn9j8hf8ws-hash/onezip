@@ -647,11 +647,17 @@ struct PackagingSheet: View {
             break
         }
 
-        guard let password = resolvePassword(for: finalSettings) else {
-            return
+        let password: String?
+        if finalSettings.passwordSource == .none {
+            password = nil
+        } else {
+            guard let resolved = resolvePassword(for: finalSettings) else {
+                return
+            }
+            password = resolved
         }
         if finalSettings.format == .zip,
-           password.unicodeScalars.contains(where: { !$0.isASCII }) {
+           (password ?? "").unicodeScalars.contains(where: { !$0.isASCII }) {
             model.alert = AppAlert(
                 title: "ZIP 密码不支持中文或非 ASCII 字符",
                 message: "请改用英文、数字或英文符号，或把格式切换为 7Z。"
