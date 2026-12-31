@@ -328,6 +328,10 @@ struct WelcomeView: View {
                         .tracking(0.5)
                         .foregroundStyle(OneZipTheme.welcomeFormats)
                         .padding(.top, 30)
+                    Text(welcomeVersionText)
+                        .font(.system(size: 11))
+                        .foregroundStyle(OneZipTheme.welcomeFormats.opacity(0.75))
+                        .padding(.top, 8)
                     Spacer(minLength: 0)
                 }
                 .padding(.horizontal, 24)
@@ -337,6 +341,10 @@ struct WelcomeView: View {
             .padding(.bottom, 16)
         }
         .background(OneZipTheme.windowBackground)
+    }
+
+    private var welcomeVersionText: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
     }
 
     private var appIcon: some View {
