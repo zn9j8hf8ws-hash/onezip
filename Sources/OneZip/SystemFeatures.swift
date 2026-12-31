@@ -105,6 +105,7 @@ enum SystemFeatures {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { showOnboarding() }
         }
         scheduleIdleTimer()
+        UpdateChecker.shared.startAutomaticChecks()
         NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { _ in
             Task { @MainActor in scheduleIdleTimer() }
         }

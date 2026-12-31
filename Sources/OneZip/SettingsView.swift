@@ -98,6 +98,7 @@ struct SettingsView: View {
     @ObservedObject private var presetStore = PackagingPresetStore.shared
     @ObservedObject private var passwordBook = PackagingPasswordBookStore.shared
     @ObservedObject private var finderMenuStore = FinderMenuConfigStore.shared
+    @ObservedObject private var updateChecker = UpdateChecker.shared
     @State private var editingPreset: PackagingPreset?
     @State private var editingPresetIsNew = false
     @State private var presetNotice: String?
@@ -166,6 +167,15 @@ struct SettingsView: View {
         )
         .task {
             await permissions.refresh()
+        }
+        .onAppear {
+            if updateChecker.consumePendingAboutRequest() {
+                selectedPage = .about
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .oneZipShowAboutSettings)) { _ in
+            _ = updateChecker.consumePendingAboutRequest()
+            selectedPage = .about
         }
         .onChange(of: windowAlwaysOnTop) { _, pinned in
             WindowActions.setPinned(pinned)
@@ -1131,15 +1141,6 @@ struct SettingsView: View {
                 }
             }
 
-            SettingsSection("版本与更新") {
-                HStack {
-                    Text("当前版本 \(SystemFeatures.appVersionText)。未配置更新服务器，自动更新暂以 Sparkle 接入位保留说明。")
-                        .font(.caption).foregroundStyle(.secondary)
-                    Spacer()
-                    Button("查看更新概览") { SystemFeatures.showUpdateOverview() }
-                }
-            }
-
             SettingsSection("窗口") {
                 Toggle("主窗口保持置顶", isOn: $windowAlwaysOnTop)
                 Toggle("在程序坞显示 OneZip 图标", isOn: $showInDock)
@@ -1257,6 +1258,7 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                 }
             }
+            softwareUpdateSection
             SettingsSection("关于") {
                 Text("个人免费压缩包管理工具，支持 ZIP、7Z、RAR、TAR、GZ、BZ2、XZ 等常见格式。")
                     .font(.caption)
@@ -1264,6 +1266,250 @@ struct SettingsView: View {
                 Button("查看开源许可") {
                     AppInfoPanels.showLicenses()
                 }
+            }
+        }
+    }
+
+
+    // MARK: - 软件更新
+
+    private var softwareUpdateSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(L("软件更新"))
+                    .font(.system(size: 15, weight: .semibold))
+                Spacer()
+                Text(LF("当前版本 V%@", updateChecker.currentVersion))
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.green)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(Color.green.opacity(0.12), in: Capsule())
+            }
+            Divider()
+            HStack(alignment: .center) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(L("检查更新"))
+                        .font(.system(size: 14, weight: .semibold))
+                    Text(L("检查 GitHub 是否有新版本"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button {
+                    updateChecker.checkManually()
+                } label: {
+                    if updateChecker.phase == .checking {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Text(L("检查更新"))
+                    }
+                }
+                .disabled(updateChecker.isBusy || updateChecker.isReadyToInstall)
+            }
+            Divider()
+            HStack {
+                Text(lastCheckLabel)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text(connectionLabel)
+                    .font(.caption)
+                    .foregroundStyle(connectionColor)
+            }
+            updateResultCard
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            Color(nsColor: .controlBackgroundColor).opacity(0.6),
+            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+        )
+    }
+
+    private var lastCheckLabel: String {
+        if let date = updateChecker.lastCheckDateText {
+            return LF("上次检查：%@", date)
+        }
+        return L("尚未检查")
+    }
+
+    private var connectionLabel: String {
+        if updateChecker.phase == .checking { return L("检查中") }
+        switch updateChecker.lastCheckSucceeded {
+        case .some(true): return L("已连接")
+        case .some(false): return L("连接失败")
+        case .none: return L("未检查")
+        }
+    }
+
+    private var connectionColor: Color {
+        switch updateChecker.lastCheckSucceeded {
+        case .some(true): return .green
+        case .some(false): return .red
+        case .none: return .gray
+        }
+    }
+
+    private func updateBadge(_ title: String, color: Color) -> some View {
+        Text(title)
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(color)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(color.opacity(0.12), in: Capsule())
+    }
+
+    private func updateCardContainer<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            content()
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            Color(nsColor: .controlBackgroundColor).opacity(0.6),
+            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+        )
+    }
+
+    @ViewBuilder
+    private var updateResultCard: some View {
+        switch updateChecker.phase {
+        case .idle:
+            EmptyView()
+        case .checking:
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text(L("正在检查 GitHub 更新…"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        case .upToDate:
+            updateCardContainer {
+                updateBadge(L("没有更新"), color: .green)
+                Text(L("当前已是最新版"))
+                    .font(.system(size: 15, weight: .semibold))
+                Text(LF("当前版本 V%@，暂时不需要更新。", updateChecker.currentVersion))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        case .available(let release):
+            updateCardContainer {
+                updateBadge(L("发现新版本"), color: .blue)
+                Text(LF("发现 V%@", release.version))
+                    .font(.system(size: 16, weight: .semibold))
+                let notes = UpdateChecker.plainReleaseNotes(release.notes)
+                if notes.isEmpty {
+                    Text(L("发现新版本，可下载并更新。"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text(notes)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(8)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if release.downloadURL == nil {
+                    Button {
+                        updateChecker.openReleasePage()
+                    } label: {
+                        Text(L("打开发布页")).frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                } else {
+                    Button {
+                        updateChecker.downloadUpdate()
+                    } label: {
+                        Text(L("立即下载更新")).frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                }
+            }
+        case .downloading(let release, let progress):
+            updateCardContainer {
+                updateBadge(L("正在下载"), color: .accentColor)
+                Text(LF("正在下载更新 V%@", release.version))
+                    .font(.system(size: 15, weight: .semibold))
+                let clamped = min(max(progress, 0), 1)
+                ProgressView(value: clamped)
+                    .progressViewStyle(.linear)
+                HStack {
+                    Text("\(Int(clamped * 100))%")
+                        .font(.system(size: 12, weight: .medium, design: .monospaced))
+                    Spacer()
+                    Text(updateChecker.downloadSizeText)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        case .preparing:
+            updateCardContainer {
+                updateBadge(L("下载完成"), color: .green)
+                Text(L("正在准备更新…"))
+                    .font(.system(size: 15, weight: .semibold))
+                ProgressView(value: 1)
+                    .progressViewStyle(.linear)
+                HStack {
+                    Text("100%")
+                        .font(.system(size: 12, weight: .medium, design: .monospaced))
+                    Spacer()
+                    Text(L("正在校验并解压安装包…"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        case .ready(let release):
+            updateCardContainer {
+                updateBadge(L("下载完成"), color: .green)
+                Text(LF("可以更新到 V%@", release.version))
+                    .font(.system(size: 15, weight: .semibold))
+                ProgressView(value: 1)
+                    .progressViewStyle(.linear)
+                HStack {
+                    Text("100%")
+                        .font(.system(size: 12, weight: .medium, design: .monospaced))
+                    Spacer()
+                    Text(updateChecker.downloadSizeText)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Button {
+                    updateChecker.installAndRestart()
+                } label: {
+                    Text(L("更新并重启")).frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+            }
+        case .installing:
+            updateCardContainer {
+                updateBadge(L("正在更新"), color: .accentColor)
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(L("正在安装更新并重启…"))
+                        .font(.system(size: 14, weight: .medium))
+                }
+            }
+        case .failed(let message):
+            updateCardContainer {
+                updateBadge(L("更新失败"), color: .red)
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 10) {
+                    if updateChecker.latestRelease?.downloadURL != nil {
+                        Button(L("重新下载")) { updateChecker.downloadUpdate() }
+                    }
+                    Button(L("选择已下载的安装包…")) { updateChecker.chooseLocalUpdateArchive() }
+                    Spacer()
+                    Button(L("打开 GitHub 发布页")) { updateChecker.openReleasePage() }
+                        .buttonStyle(.link)
+                }
+                .controlSize(.small)
             }
         }
     }

@@ -73,6 +73,12 @@ struct OneZipApp: App {
                 .frame(width: 760, height: 560)
         }
         .commands {
+            CommandGroup(after: .appInfo) {
+                Button("检查更新…") {
+                    UpdateChecker.shared.openAboutAndCheck()
+                }
+            }
+
             CommandGroup(replacing: .newItem) {
                 Button("打开压缩包…") {
                     model.chooseArchive()

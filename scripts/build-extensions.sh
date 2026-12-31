@@ -82,6 +82,12 @@ codesign --force --options runtime --timestamp=none \
 
 codesign --verify --deep --strict "$APP_DIR"
 
+if [[ "${ONEZIP_SKIP_INSTALL:-0}" == "1" ]]; then
+    echo "Extensions signed and embedded with team $TEAM_ID (skipped installing to $INSTALLED_APP)."
+    echo "$APP_DIR"
+    exit 0
+fi
+
 pkill -f "$INSTALLED_APP/Contents/MacOS/OneZip" 2>/dev/null || true
 find "$INSTALLED_APP" -depth -delete 2>/dev/null || true
 ditto "$APP_DIR" "$INSTALLED_APP"
