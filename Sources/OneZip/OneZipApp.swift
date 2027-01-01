@@ -70,8 +70,14 @@ struct OneZipApp: App {
         Settings {
             SettingsView()
                 .environmentObject(ThemeAccentStore.shared)
-                .frame(width: 760, height: 560)
+                .frame(
+                    minWidth: 680,
+                    idealWidth: 760,
+                    minHeight: 480,
+                    idealHeight: 560
+                )
         }
+        .windowResizability(.contentMinSize)
         .commands {
             CommandGroup(after: .appInfo) {
                 Button("检查更新…") {
@@ -317,6 +323,9 @@ struct OneZipApp: App {
                 }
                 Button("查看开源许可") {
                     AppInfoPanels.showLicenses()
+                }
+                Button("发送反馈…") {
+                    AppInfoPanels.openFeedback()
                 }
             }
         }
@@ -668,24 +677,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             case "per-item":
                 WindowRegistry.shared.currentModel.beginPackaging(with: fileURLs, preferPerItem: true)
             case "compress-default":
-                WindowRegistry.shared.currentModel.beginPackaging(
-                    with: fileURLs,
-                    presetID: PackagingPresetStore.shared.defaultPreset?.id
-                )
+                if let preset = PackagingPresetStore.shared.defaultPreset {
+                    WindowRegistry.shared.currentModel.createArchiveFromPreset(
+                        sources: fileURLs,
+                        preset: preset
+                    )
+                } else {
+                    let builtIn = PackagingPreset(
+                        name: PackagingPurpose.general.title,
+                        settings: PackagingPurpose.general.settings()
+                    )
+                    WindowRegistry.shared.currentModel.createArchiveFromPreset(
+                        sources: fileURLs,
+                        preset: builtIn
+                    )
+                }
             case "compress-pinned":
-                WindowRegistry.shared.currentModel.beginPackaging(
-                    with: fileURLs,
-                    presetID: PackagingPresetStore.shared.presets.first(where: \.isPinned)?.id
-                )
+                if let preset = PackagingPresetStore.shared.presets.first(where: \.isPinned) {
+                    WindowRegistry.shared.currentModel.createArchiveFromPreset(
+                        sources: fileURLs,
+                        preset: preset
+                    )
+                } else {
+                    WindowRegistry.shared.currentModel.alert = AppAlert(
+                        title: "没有固定预设",
+                        message: "请先在“设置 → 压缩 → 压缩预设”中固定一个预设，再使用“用固定预设压缩”。"
+                    )
+                }
             case "compress-preset":
                 if let presetValue,
                    let preset = PackagingPresetStore.shared.presets.first(where: {
                        $0.id.uuidString.caseInsensitiveCompare(presetValue) == .orderedSame
                            || $0.name == presetValue
                    }) {
-                    WindowRegistry.shared.currentModel.beginPackaging(
-                        with: fileURLs,
-                        presetID: preset.id
+                    WindowRegistry.shared.currentModel.createArchiveFromPreset(
+                        sources: fileURLs,
+                        preset: preset
                     )
                 } else {
                     WindowRegistry.shared.currentModel.beginPackaging(

@@ -137,6 +137,8 @@ final class ArchiveContextMenuController: NSObject, NSMenuDelegate {
             add(menu, "拷贝解压后路径", action: {
                 model.copyResolvedPath(for: entry)
             })
+            add(menu, "分享所选…", action: { model.shareSelectedEntries() })
+            add(menu, "在压缩包内定位", action: { model.locateEntryInFolder(entry) })
             add(menu, "显示简介…", action: { model.showInfo(for: entry) })
             return
         }

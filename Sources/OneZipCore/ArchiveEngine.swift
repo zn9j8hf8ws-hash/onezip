@@ -15,6 +15,20 @@ public final class ArchiveEngine: @unchecked Sendable {
 
     public func list(archiveURL: URL, password: String? = nil) async throws -> ArchiveContents {
         try validatePassword(password)
+        if isCompressedTar(archiveURL) {
+            let temporaryDirectory = try makeTemporaryDirectory()
+            defer { try? fileManager.removeItem(at: temporaryDirectory) }
+            let tarURL = try await materializeTar(
+                archiveURL: archiveURL,
+                in: temporaryDirectory
+            )
+            let inner = try await list(archiveURL: tarURL, password: nil)
+            return ArchiveContents(
+                url: archiveURL,
+                entries: inner.entries,
+                formatName: compressedTarFormatName(for: archiveURL)
+            )
+        }
         if isLZ4(archiveURL) {
             guard let info = try lz4FrameInfo(archiveURL) else {
                 throw ArchiveError.unsupportedFormat
@@ -55,21 +69,6 @@ public final class ArchiveEngine: @unchecked Sendable {
                 formatName: "BZIP2"
             )
         }
-        if isCompressedTar(archiveURL) {
-            let temporaryDirectory = try makeTemporaryDirectory()
-            defer { try? fileManager.removeItem(at: temporaryDirectory) }
-            let tarURL = try await materializeTar(
-                archiveURL: archiveURL,
-                in: temporaryDirectory
-            )
-            let inner = try await list(archiveURL: tarURL, password: nil)
-            return ArchiveContents(
-                url: archiveURL,
-                entries: inner.entries,
-                formatName: compressedTarFormatName(for: archiveURL)
-            )
-        }
-
         var sanitizedDirectory: URL?
         var effectiveArchiveURL = archiveURL
         if isGzip(archiveURL) || isBzip2(archiveURL) || isXZ(archiveURL),
@@ -1328,8 +1327,8 @@ public final class ArchiveEngine: @unchecked Sendable {
     private func isCompressedTar(_ url: URL) -> Bool {
         let name = url.lastPathComponent.lowercased()
         return [
-            ".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst",
-            ".tgz", ".tbz", ".tbz2", ".txz", ".tzst"
+            ".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tar.lz4",
+            ".tgz", ".tbz", ".tbz2", ".txz", ".tzst", ".tlz4"
         ].contains { name.hasSuffix($0) }
     }
 
@@ -1361,6 +1360,7 @@ public final class ArchiveEngine: @unchecked Sendable {
             return "TAR.BZ2"
         }
         if name.hasSuffix(".tar.xz") || name.hasSuffix(".txz") { return "TAR.XZ" }
+        if name.hasSuffix(".tar.lz4") || name.hasSuffix(".tlz4") { return "TAR.LZ4" }
         return "TAR.ZST"
     }
 

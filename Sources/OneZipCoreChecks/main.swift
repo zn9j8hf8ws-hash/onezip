@@ -1025,13 +1025,75 @@ for n in (0, 1, 5):
     )
 
     try await runRound5RegressionChecks(engine: engine, root: root)
+    try await runFormatCoverageChecks(engine: engine, root: root)
 
-    print("OneZipCoreChecks: 7Z、隐式目录、TAR.GZ、密码、ZIP64/流式/长注释/反斜杠/空目录/Zstd 7Z/稀疏 TAR/原生并行 ZIP/A修复回归 检查通过")
+    print("OneZipCoreChecks: 7Z、隐式目录、TAR.GZ、密码、ZIP64/流式/长注释/反斜杠/空目录/Zstd 7Z/稀疏 TAR/原生并行 ZIP/A修复/LZ4/TAR.XZ/TAR.BZ2/WIM/ITZ 检查通过")
 } catch {
     fputs("OneZipCoreChecks integration failed: \(error)\n", stderr)
     exit(1)
 }
 
+
+func runFormatCoverageChecks(engine: ArchiveEngine, root: URL) async throws {
+    let fm = FileManager.default
+    let tool = try engine.executableURL().path
+    let base = root.appendingPathComponent("format-coverage", isDirectory: true)
+    try fm.createDirectory(at: base, withIntermediateDirectories: true)
+    let payload = "fmt-payload"
+    let source = base.appendingPathComponent("payload.txt")
+    try Data(payload.utf8).write(to: source)
+
+    func verify(_ archive: URL, label: String) async throws {
+        let listed = try await engine.list(archiveURL: archive)
+        try expect(
+            listed.entries.contains(where: { !$0.isDirectory && $0.name == "payload.txt" }),
+            "\(label) 列表缺少 payload.txt"
+        )
+        let out = base.appendingPathComponent("out-\(label)", isDirectory: true)
+        try await engine.extract(ExtractionRequest(archiveURL: archive, destinationURL: out))
+        var found = false
+        if let enumerator = fm.enumerator(at: out, includingPropertiesForKeys: nil) {
+            while let url = enumerator.nextObject() as? URL {
+                if url.lastPathComponent == "payload.txt",
+                   let text = try? String(contentsOf: url, encoding: .utf8),
+                   text == payload {
+                    found = true
+                    break
+                }
+            }
+        }
+        try expect(found, "\(label) 解压内容不正确")
+    }
+
+    let tarLZ4 = base.appendingPathComponent("sample.tar.lz4")
+    let rawTar = base.appendingPathComponent("sample.tar")
+    try runPython("""
+import sys, tarfile
+with tarfile.open(sys.argv[2], 'w') as tar:
+    tar.add(sys.argv[1], arcname='payload.txt')
+""", [source.path, rawTar.path])
+    try runTool(tool, ["a", "-tlz4", tarLZ4.path, rawTar.path], workingDirectory: base)
+    try await verify(tarLZ4, label: "TAR.LZ4")
+
+    let itz = base.appendingPathComponent("sample.itz")
+    try runTool(tool, ["a", "-tzip", itz.path, source.path], workingDirectory: base)
+    try await verify(itz, label: "ITZ")
+
+    let wim = base.appendingPathComponent("sample.wim")
+    try runTool(tool, ["a", "-twim", wim.path, source.path], workingDirectory: base)
+    try await verify(wim, label: "WIM")
+
+    let txz = base.appendingPathComponent("sample.tar.xz")
+    let tbz = base.appendingPathComponent("sample.tar.bz2")
+    try runPython("""
+import sys, tarfile
+for path, mode in [(sys.argv[2], 'w:xz'), (sys.argv[3], 'w:bz2')]:
+    with tarfile.open(path, mode) as tar:
+        tar.add(sys.argv[1], arcname='payload.txt')
+""", [source.path, txz.path, tbz.path])
+    try await verify(txz, label: "TAR.XZ")
+    try await verify(tbz, label: "TAR.BZ2")
+}
 
 func runRound5RegressionChecks(engine: ArchiveEngine, root: URL) async throws {
     let fileManager = FileManager.default

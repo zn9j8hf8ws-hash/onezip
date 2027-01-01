@@ -70,6 +70,7 @@ targets:
     platform: macOS
     sources:
       - path: ../Sources/OneZipQuickLookThumbnail
+      - path: ../Sources/OneZipCore
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: local.liu.onezip.Thumbnail
@@ -79,3 +80,4 @@ targets:
         SKIP_INSTALL: YES
     dependencies:
       - sdk: QuickLookThumbnailing.framework
+      - target: CLibdeflate

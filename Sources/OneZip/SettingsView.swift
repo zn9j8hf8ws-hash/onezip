@@ -87,6 +87,8 @@ struct SettingsView: View {
     @AppStorage("touchIDPasswords") private var touchIDPasswords = false
     @AppStorage("appearanceMode") private var appearanceMode = AppAppearance.system.rawValue
     @AppStorage("removeQuarantineAfterExtract") private var removeQuarantineAfterExtract = false
+    @AppStorage("installArchiveAction") private var installArchiveAction = "keep"
+    @AppStorage("installAutoClose") private var installAutoClose = false
     @AppStorage("showAuxiliaryFiles") private var showAuxiliaryFiles = false
     @AppStorage("useMiniByDefault") private var useMiniByDefault = false
     @AppStorage("miniDefaultView") private var miniDefaultView = BrowserViewMode.list.rawValue
@@ -99,6 +101,7 @@ struct SettingsView: View {
     @ObservedObject private var passwordBook = PackagingPasswordBookStore.shared
     @ObservedObject private var finderMenuStore = FinderMenuConfigStore.shared
     @ObservedObject private var updateChecker = UpdateChecker.shared
+    @AppStorage("updateCheckIntervalDays") private var updateCheckIntervalDays = 7
     @State private var editingPreset: PackagingPreset?
     @State private var editingPresetIsNew = false
     @State private var presetNotice: String?
@@ -111,6 +114,7 @@ struct SettingsView: View {
     @State private var newPasswordBookPassword = ""
     @State private var associationStatus: String?
     @State private var cacheStatus: String?
+    @State private var cacheUsageText: String?
     @AppStorage(ExtractionPreferences.postExtractKey)
     private var postExtractAction = ArchivePostExtractAction.keep.rawValue
     @AppStorage(ExtractionPreferences.autoCloseKey)
@@ -809,6 +813,24 @@ struct SettingsView: View {
                 ForEach(Self.serviceDefinitions, id: \.id) { item in
                     Toggle(item.title, isOn: serviceBinding(id: item.id))
                 }
+                HStack {
+                    Button("全部关闭") {
+                        for item in Self.serviceDefinitions {
+                            serviceToggles[item.id] = false
+                        }
+                        UserDefaults.standard.set(serviceToggles, forKey: ExtractionPreferences.serviceTogglesKey)
+                        finderRepairStatus = "已关闭全部系统服务项。"
+                    }
+                    Button("全部启用") {
+                        for item in Self.serviceDefinitions {
+                            serviceToggles[item.id] = true
+                        }
+                        UserDefaults.standard.set(serviceToggles, forKey: ExtractionPreferences.serviceTogglesKey)
+                        finderRepairStatus = "已启用全部系统服务项。"
+                    }
+                    Spacer()
+                }
+                .controlSize(.small)
             }
 
             SettingsSection("访达扩展与移动存储") {
@@ -906,6 +928,15 @@ struct SettingsView: View {
                 Text("移除从网络下载文件的隔离标记，让应用可直接打开。仅建议对可信来源开启。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                Picker("安装完成后处理安装包", selection: $installArchiveAction) {
+                    Text("保留原安装包").tag("keep")
+                    Text("移入废纸篓").tag("trash")
+                    Text("每次询问").tag("ask")
+                }
+                Toggle("安装完成后自动关闭压缩包窗口", isOn: $installAutoClose)
+                Text("仅在使用 OneZip 安装压缩包内的 App 或 PKG 成功后生效；失败时不会处理原安装包。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
             SettingsSection("解压完成") {
                 Toggle("完成后在访达中显示解压结果", isOn: $revealAfterExtract)
@@ -939,23 +970,6 @@ struct SettingsView: View {
                     Text("Liquid 质感").tag("liquid")
                 }
                 Text("macOS 26 及以上使用系统 Liquid Glass；当前系统使用近似毛玻璃材质。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                HStack {
-                    Text("标题栏布局")
-                    Spacer()
-                    Button("恢复默认布局") {
-                        UserDefaults.standard.set(
-                            "title,brand",
-                            forKey: "miniChromeLayout"
-                        )
-                    }
-                    .controlSize(.small)
-                }
-            }
-
-            SettingsSection("标题栏（Mini 内）") {
-                Text("在 Mini 标题栏可拖动“文件名 / 品牌标识”两组互换位置，右键标题栏可交换它们；窗口控制按钮位于底栏左侧。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -999,6 +1013,11 @@ struct SettingsView: View {
                 .frame(maxHeight: 300)
             }
         }
+    }
+
+    private func refreshCacheUsage() {
+        let bytes = AppModel.shared.temporaryCacheUsage()
+        cacheUsageText = "当前占用：" + ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }
 
     private func associationRow(_ ext: String) -> some View {
@@ -1105,22 +1124,34 @@ struct SettingsView: View {
             SettingsSection("缓存与临时文件") {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("清理普通预览缓存")
-                        Text("缩略图和诊断日志会保留。")
+                        Text("预览缓存和临时文件")
+                        Text(cacheUsageText ?? "正在统计…")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
+                    Button("刷新") {
+                        refreshCacheUsage()
+                    }
+                    .controlSize(.small)
                     Button("清理") {
                         AppModel.shared.clearPreviewCache()
-                        cacheStatus = "预览缓存已清理。"
+                        cacheStatus = "预览缓存与临时文件已清理。"
+                        refreshCacheUsage()
                     }
+                    .controlSize(.small)
                 }
+                Text("只清理可重新生成的预览和临时文件；缩略图和诊断日志会保留。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 if let cacheStatus {
                     Text(cacheStatus)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+            }
+            .task {
+                refreshCacheUsage()
             }
 
             SettingsSection("诊断日志") {
@@ -1263,8 +1294,13 @@ struct SettingsView: View {
                 Text("个人免费压缩包管理工具，支持 ZIP、7Z、RAR、TAR、GZ、BZ2、XZ 等常见格式。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                Button("查看开源许可") {
-                    AppInfoPanels.showLicenses()
+                HStack(spacing: 12) {
+                    Button("查看开源许可") {
+                        AppInfoPanels.showLicenses()
+                    }
+                    Button("发送反馈…") {
+                        AppInfoPanels.openFeedback()
+                    }
                 }
             }
         }
@@ -1306,6 +1342,29 @@ struct SettingsView: View {
                     }
                 }
                 .disabled(updateChecker.isBusy || updateChecker.isReadyToInstall)
+            }
+            Divider()
+            HStack(alignment: .center) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(L("自动检查更新"))
+                        .font(.system(size: 14, weight: .semibold))
+                    Text(L("只检查新版本；下载和安装仍由你手动确认"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Picker("", selection: $updateCheckIntervalDays) {
+                    Text(L("仅手动")).tag(0)
+                    Text(L("每天")).tag(1)
+                    Text(L("每 3 天")).tag(3)
+                    Text(L("每 7 天")).tag(7)
+                    Text(L("每 15 天")).tag(15)
+                }
+                .labelsHidden()
+                .frame(width: 120)
+                .onChange(of: updateCheckIntervalDays) { _, _ in
+                    updateChecker.rescheduleAutomaticChecks()
+                }
             }
             Divider()
             HStack {
@@ -1753,20 +1812,66 @@ private struct ExcludeDropReviewSheet: View {
     }
 }
 
-/// 把“外观”设置同步到设置窗口自身的 NSWindow，使弹窗按钮等原生控件一起变深浅。
+/// 把“外观”设置同步到设置窗口自身的 NSWindow，使弹窗按钮等原生控件一起变深浅；
+/// 并持续保持设置窗口可拖动边角调整大小（SwiftUI 的 Settings 场景会固定 styleMask）。
 private struct SettingsWindowAppearance: NSViewRepresentable {
     let appearance: NSAppearance?
 
     func makeNSView(context: Context) -> NSView {
-        let view = NSView(frame: .zero)
-        DispatchQueue.main.async { view.window?.appearance = appearance }
-        return view
+        SettingsWindowHostView(appearance: appearance)
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {
-        DispatchQueue.main.async {
-            guard let window = nsView.window, window.appearance != appearance else { return }
-            window.appearance = appearance
+        guard let view = nsView as? SettingsWindowHostView else { return }
+        view.appearanceOverride = appearance
+        view.apply()
+    }
+}
+
+private final class SettingsWindowHostView: NSView {
+    var appearanceOverride: NSAppearance?
+    private var windowObserver: NSObjectProtocol?
+
+    init(appearance: NSAppearance?) {
+        appearanceOverride = appearance
+        super.init(frame: .zero)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if let windowObserver {
+            NotificationCenter.default.removeObserver(windowObserver)
+            self.windowObserver = nil
+        }
+        guard let window else { return }
+        apply()
+        windowObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didUpdateNotification,
+            object: window,
+            queue: .main
+        ) { [weak self] _ in
+            self?.apply()
+        }
+    }
+
+    func apply() {
+        guard let window else { return }
+        if window.appearance != appearanceOverride {
+            window.appearance = appearanceOverride
+        }
+        if !window.styleMask.contains(.resizable) {
+            window.styleMask.insert(.resizable)
+        }
+    }
+
+    deinit {
+        if let windowObserver {
+            NotificationCenter.default.removeObserver(windowObserver)
         }
     }
 }

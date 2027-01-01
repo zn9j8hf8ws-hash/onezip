@@ -110,11 +110,106 @@ private struct PerItemPackagingOutcome {
     let succeeded: [URL]
     let failures: [(source: URL, reason: String)]
     let sourceNotes: [String]
+    let cancelledCount: Int
 }
 
 struct BatchRenameDraft: Identifiable {
     let id = UUID()
     let selectedPaths: Set<String>
+}
+
+private struct PerItemResult {
+    let index: Int
+    let source: URL
+    let succeeded: URL?
+    let note: String?
+    let failureReason: String?
+    var cancelled: Bool = false
+}
+
+/// 逐项压缩运行中的子任务句柄，支持单独取消某一项。
+private final class PerItemRunningTasksBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var tasks: [Int: Task<Void, Never>] = [:]
+    private var cancelled: Set<Int> = []
+
+    func set(index: Int, task: Task<Void, Never>) {
+        lock.lock()
+        let alreadyCancelled = cancelled.contains(index)
+        tasks[index] = task
+        lock.unlock()
+        if alreadyCancelled { task.cancel() }
+    }
+
+    func remove(index: Int) {
+        lock.lock()
+        tasks[index] = nil
+        lock.unlock()
+    }
+
+    func cancel(index: Int) {
+        lock.lock()
+        cancelled.insert(index)
+        let task = tasks[index]
+        lock.unlock()
+        task?.cancel()
+    }
+
+    func cancelAll() {
+        lock.lock()
+        cancelled.formUnion(tasks.keys)
+        let all = Array(tasks.values)
+        lock.unlock()
+        for task in all { task.cancel() }
+    }
+
+    func isCancelled(index: Int) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled.contains(index)
+    }
+}
+
+/// 合并并行逐项压缩进度，保证总进度只增不减。
+private final class PerItemProgressTracker: @unchecked Sendable {
+    private let total: Int
+    private let lock = NSLock()
+    private var values: [Int: Double] = [:]
+    private var completed: Set<Int> = []
+    private var lastReported = 0.0
+
+    init(total: Int) {
+        self.total = max(1, total)
+    }
+
+    func update(index: Int, value: Double) -> Double {
+        lock.lock()
+        defer { lock.unlock() }
+        values[index] = max(0, min(1, value))
+        return recalculateLocked()
+    }
+
+    @discardableResult
+    func markCompleted(index: Int) -> Double {
+        lock.lock()
+        defer { lock.unlock() }
+        values[index] = 1
+        completed.insert(index)
+        return recalculateLocked()
+    }
+
+    func snapshot() -> (progress: Double, completed: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (lastReported, completed.count)
+    }
+
+    private func recalculateLocked() -> Double {
+        let sum = values.values.reduce(0, +)
+        let value = max(lastReported, min(1, sum / Double(total)))
+        lastReported = value
+        return value
+    }
 }
 
 private enum ArchiveClipboardMode {
@@ -358,6 +453,15 @@ final class AppModel: ObservableObject {
     @Published var externalEditBadgePaths: Set<String> = []
     private var editUndoStack: [URL] = []
     private var editRedoStack: [URL] = []
+
+    private struct DraftEditSnapshot {
+        let entries: [ArchiveEntry]
+        let sources: [String: URL]
+        let selection: Set<String>
+        let currentPath: String
+    }
+    private var draftUndoStack: [DraftEditSnapshot] = []
+    private var draftRedoStack: [DraftEditSnapshot] = []
     private var externalEditSessions: [String: ExternalEditSession] = [:]
 
     @Published var selection: Set<String> = [] {
@@ -427,6 +531,7 @@ final class AppModel: ObservableObject {
     }
     private let fileManager = FileManager.default
     private var cacheWriteCount = 0
+    private var sharingPicker: NSSharingServicePicker?
 
     private var cacheRoot: URL {
         fileManager.urls(for: .cachesDirectory, in: .userDomainMask)[0]
@@ -607,8 +712,15 @@ final class AppModel: ObservableObject {
         return false
     }
 
-    var canUndoArchiveEdit: Bool { !editUndoStack.isEmpty && !isBusy }
-    var canRedoArchiveEdit: Bool { !editRedoStack.isEmpty && !isBusy }
+    var canUndoArchiveEdit: Bool {
+        if isDraftArchive { return !draftUndoStack.isEmpty && !isBusy }
+        return !editUndoStack.isEmpty && !isBusy
+    }
+
+    var canRedoArchiveEdit: Bool {
+        if isDraftArchive { return !draftRedoStack.isEmpty && !isBusy }
+        return !editRedoStack.isEmpty && !isBusy
+    }
     var hasArchiveEditHighlight: Bool { !editHighlightPaths.isEmpty }
 
     func isEditHighlighted(_ path: String) -> Bool {
@@ -1448,6 +1560,39 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// 等待 iCloud 等云端占位文件下载到本地；超时或取消时给出明确提示，交给普通错误处理。
+    private func ensureCloudFileAvailable(
+        _ url: URL,
+        timeout: TimeInterval = 120
+    ) async throws {
+        guard url.isFileURL else { return }
+        let keys: Set<URLResourceKey> = [
+            .isUbiquitousItemKey,
+            .ubiquitousItemDownloadingStatusKey
+        ]
+        guard let values = try? url.resourceValues(forKeys: keys),
+              values.isUbiquitousItem == true else { return }
+        if values.ubiquitousItemDownloadingStatus == .current,
+           fileManager.fileExists(atPath: url.path) {
+            return
+        }
+        try? fileManager.startDownloadingUbiquitousItem(at: url)
+        var waited: TimeInterval = 0
+        while waited < timeout {
+            try Task.checkCancellation()
+            let current = try? url.resourceValues(forKeys: keys)
+            if current?.ubiquitousItemDownloadingStatus == .current,
+               fileManager.fileExists(atPath: url.path) {
+                return
+            }
+            try await Task.sleep(nanoseconds: 500_000_000)
+            waited += 0.5
+        }
+        throw ArchiveError.failed(
+            LF("云端文件“%@”尚未下载到本地，请先在访达中完成下载后重试。", url.lastPathComponent)
+        )
+    }
+
     func openArchive(
         _ url: URL,
         autoExtract: Bool = false
@@ -1475,8 +1620,16 @@ final class AppModel: ObservableObject {
             )
             return
         }
+        do {
+            try await ensureCloudFileAvailable(url)
+        } catch {
+            alert = AppAlert(title: "无法打开云端文件", message: error.localizedDescription)
+            return
+        }
         isLoading = true
         isDraftArchive = false
+        draftUndoStack.removeAll()
+        draftRedoStack.removeAll()
         draftSources = []
         pendingCreatePaths = []
         isIndexing = true
@@ -1810,6 +1963,17 @@ final class AppModel: ObservableObject {
         currentScrollPoint = snapshot.scrollPoint
         scrollRequestToken = UUID()
         NotificationCenter.default.post(name: .oneZipScrollToSelection, object: nil)
+    }
+
+    func locateEntryInFolder(_ entry: ArchiveEntry) {
+        guard archive != nil else { return }
+        pathBackStack.append(currentPathSnapshot())
+        pathForwardStack = []
+        searchText = ""
+        currentPath = entry.isDirectory ? entry.path : entry.parentPath
+        selection = [entry.id]
+        selectionFocusID = entry.id
+        requestScrollToSelection()
     }
 
     func requestScrollToSelection() {
@@ -2934,6 +3098,8 @@ final class AppModel: ObservableObject {
         cleanupDraftStaging()
         draftEntrySources = [:]
         archiveClipboard = nil
+        draftUndoStack.removeAll()
+        draftRedoStack.removeAll()
         isDraftArchive = true
         archiveHistory = []
         expandedFolders = []
@@ -3033,6 +3199,22 @@ final class AppModel: ObservableObject {
             }
         }
         return result
+    }
+
+    private func pushDraftUndoSnapshot() {
+        guard isDraftArchive, let archive else { return }
+        draftUndoStack.append(
+            DraftEditSnapshot(
+                entries: archive.entries,
+                sources: draftEntrySources,
+                selection: selection,
+                currentPath: currentPath
+            )
+        )
+        if draftUndoStack.count > 50 {
+            draftUndoStack.removeFirst()
+        }
+        draftRedoStack.removeAll()
     }
 
     private func publishDraftEntries(_ entries: [ArchiveEntry], selecting paths: [String] = []) {
@@ -3142,6 +3324,7 @@ final class AppModel: ObservableObject {
             return !activeFileSources.contains(url.path)
         }
         guard !additions.isEmpty else { return }
+        pushDraftUndoSnapshot()
         draftSources.append(contentsOf: additions)
         var entries = archive?.entries ?? []
         var reserved = Set(entries.filter { $0.parentPath.isEmpty }.map(\.name))
@@ -3194,6 +3377,92 @@ final class AppModel: ObservableObject {
         showMainWindow()
     }
 
+    /// 访达右键/服务菜单使用预设时直接开始压缩，不再弹出创建面板。
+    /// 预设缺少固定密码或密码本中找不到密码时，才弹出密码输入框；取消则不创建。
+    func createArchiveFromPreset(sources: [URL], preset: PackagingPreset, presetName: String? = nil) {
+        guard !sources.isEmpty else { return }
+        var finalSettings = preset.settings
+        finalSettings.normalize()
+        let presetStore = PackagingPresetStore.shared
+        let password: String?
+        switch finalSettings.passwordSource {
+        case .none:
+            password = nil
+        case .fixed:
+            let stored = PresetSecretStore.password(for: preset.id)
+            if !stored.isEmpty {
+                password = stored
+            } else {
+                password = PasswordPrompt.request(
+                    title: "请输入固定密码",
+                    message: LF("预设“%@”没有保存固定密码，或需要重新输入。", preset.name),
+                    preferredName: sources.count == 1 ? sources[0].lastPathComponent : "新建压缩包",
+                    requireConfirmation: false
+                )
+            }
+        case .passwordBook:
+            if let saved = PackagingPasswordBookStore.shared.password(named: finalSettings.passwordBookName) {
+                password = saved
+            } else {
+                password = PasswordPrompt.request(
+                    title: "请输入压缩包密码",
+                    message: LF("密码本中没有找到“%@”，请输入密码。", finalSettings.passwordBookName),
+                    preferredName: sources.count == 1 ? sources[0].lastPathComponent : "新建压缩包",
+                    requireConfirmation: true
+                )
+            }
+        case .ask:
+            password = PasswordPrompt.request(
+                title: "请输入压缩包密码",
+                message: "密码仅用于本次创建的压缩包。",
+                preferredName: sources.count == 1 ? sources[0].lastPathComponent : "新建压缩包",
+                requireConfirmation: true
+            )
+        }
+        if finalSettings.passwordSource != .none, password == nil {
+            return
+        }
+        if finalSettings.format == .zip,
+           (password ?? "").unicodeScalars.contains(where: { !$0.isASCII }) {
+            alert = AppAlert(
+                title: "ZIP 密码不支持中文或非 ASCII 字符",
+                message: "请改用英文、数字或英文符号，或把预设格式切换为 7Z。"
+            )
+            return
+        }
+        let excludePatterns = presetStore.wildcardPatterns() + finalSettings.excludePatterns
+        let resolvedPresetName = presetName ?? preset.name
+        if finalSettings.packagingMode == .perItem {
+            createArchivesPerItem(
+                sources: sources,
+                settings: finalSettings,
+                password: password,
+                excludePatterns: excludePatterns,
+                windowsNameActions: [:],
+                presetName: resolvedPresetName
+            )
+            return
+        }
+        let destination = PackagingSheet.computeOutputURL(
+            sources: sources,
+            settings: finalSettings,
+            presetName: resolvedPresetName
+        )
+        let splitSize = finalSettings.resolvedSplitVolumeSize(sources: sources)
+        createArchive(
+            sources: sources,
+            destination: destination,
+            settings: finalSettings,
+            password: password,
+            splitVolumeSize: splitSize,
+            excludePatterns: excludePatterns,
+            windowsNameActions: [:],
+            comment: finalSettings.comment.trimmingCharacters(in: .whitespacesAndNewlines),
+            presetName: resolvedPresetName,
+            sourceHandling: finalSettings.sourceHandling
+        )
+    }
+
     func addFilesToCurrentArchive(to targetPath: String? = nil) {
         if isDraftArchive {
             addFilesToDraft()
@@ -3210,7 +3479,7 @@ final class AppModel: ObservableObject {
         handleExternalDrop(panel.urls, to: targetPath)
     }
 
-    private func addDraftFolder(path: String) -> Bool {
+    private func addDraftFolder(path: String, recordUndo: Bool = true) -> Bool {
         guard let archive else { return false }
         if archive.entries.contains(where: { $0.path == path || $0.path.hasPrefix(path + "/") }) {
             alert = AppAlert(
@@ -3219,6 +3488,7 @@ final class AppModel: ObservableObject {
             )
             return false
         }
+        if recordUndo { pushDraftUndoSnapshot() }
         let entry = ArchiveEntry(
             path: path,
             isDirectory: true,
@@ -3236,6 +3506,7 @@ final class AppModel: ObservableObject {
         let remaining = archive.entries.filter { entry in
             !doomed.contains { entry.path == $0 || entry.path.hasPrefix($0 + "/") }
         }
+        pushDraftUndoSnapshot()
         let remainingIDs = Set(remaining.map(\.id))
         draftEntrySources = draftEntrySources.filter { remainingIDs.contains($0.key) }
         if let hit = doomed.first(where: { currentPath == $0 || currentPath.hasPrefix($0 + "/") }) {
@@ -3253,6 +3524,7 @@ final class AppModel: ObservableObject {
             )
             return false
         }
+        pushDraftUndoSnapshot()
         var mapping = draftEntrySources
         var updated: [ArchiveEntry] = []
         for entry in archive.entries {
@@ -3279,7 +3551,8 @@ final class AppModel: ObservableObject {
         paths: [String],
         destinationPath: String,
         names: [String],
-        copy: Bool
+        copy: Bool,
+        recordUndo: Bool = true
     ) -> [String]? {
         guard let archive else { return nil }
         let roots = topLevelPaths(paths)
@@ -3294,6 +3567,7 @@ final class AppModel: ObservableObject {
         let targetRoots = zip(roots, names).map { root, name in
             destinationPath.isEmpty ? name : destinationPath + "/" + name
         }
+        if recordUndo { pushDraftUndoSnapshot() }
         var additions: [ArchiveEntry] = []
         var additionSources: [String: URL] = [:]
         for (root, targetRoot) in zip(roots, targetRoots) {
@@ -3384,13 +3658,15 @@ final class AppModel: ObservableObject {
         }
         let roots = topLevelPaths(selectedEntries.map(\.path))
         if isDraftArchive {
-            guard addDraftFolder(path: folderPath) else { return }
+            pushDraftUndoSnapshot()
+            guard addDraftFolder(path: folderPath, recordUndo: false) else { return }
             let rootNames = roots.map { ($0 as NSString).lastPathComponent }
             _ = draftTransferEntries(
                 paths: roots,
                 destinationPath: folderPath,
                 names: rootNames,
-                copy: false
+                copy: false,
+                recordUndo: false
             )
             selection = [folderPath]
             return
@@ -3960,90 +4236,196 @@ final class AppModel: ObservableObject {
 
     private func runPerItemPackagingJob(_ job: PerItemPackagingJob) {
         operation = OperationState(title: "正在逐项创建压缩包", isRunning: true)
-        let taskID = ProgressCenter.shared.enqueue(
+        perItemReservedDestinations = []
+        let total = job.sources.count
+        let taskID = ProgressCenter.shared.enqueueWithSubtasks(
             title: "正在逐项创建压缩包",
-            work: { [weak self] report in
+            subtaskTitles: job.sources.map(\.lastPathComponent),
+            work: { [weak self] report, group in
                 guard let self else { return }
+                let tracker = PerItemProgressTracker(total: total)
+                let taskBox = PerItemRunningTasksBox()
+                report(0, "准备：\(job.sources.first?.lastPathComponent ?? "")")
+                var streamContinuation: AsyncStream<PerItemResult>.Continuation?
+                let stream = AsyncStream<PerItemResult> { streamContinuation = $0 }
+                guard let continuation = streamContinuation else { return }
+                for index in 0..<total where index < group.ids.count {
+                    let subtaskID = group.ids[index]
+                    group.setCancelHandler(id: subtaskID) {
+                        taskBox.cancel(index: index)
+                    }
+                }
+                var results: [PerItemResult] = []
+                var nextIndex = 0
+                var runningIndices: Set<Int> = []
+                var recorded = 0
+                let parallelLimit = 4
+
+                let launch: @MainActor (Int) -> Void = { index in
+                    let source = job.sources[index]
+                    let subtaskID = group.ids[index]
+                    group.update(id: subtaskID, state: .running)
+                    runningIndices.insert(index)
+                    let task = Task { @MainActor [weak self] in
+                        let result: PerItemResult
+                        if let self {
+                            do {
+                                result = try await self.createPerItemArchive(
+                                    index: index,
+                                    source: source,
+                                    job: job,
+                                    tracker: tracker,
+                                    report: report,
+                                    onItemProgress: { value, detail in
+                                        let clamped = max(0, min(1, value))
+                                        Task { @MainActor in
+                                            group.update(
+                                                id: subtaskID,
+                                                progress: clamped,
+                                                detail: detail,
+                                                state: .running
+                                            )
+                                        }
+                                    }
+                                )
+                            } catch is CancellationError {
+                                result = PerItemResult(
+                                    index: index,
+                                    source: source,
+                                    succeeded: nil,
+                                    note: nil,
+                                    failureReason: nil,
+                                    cancelled: true
+                                )
+                            } catch let error as ArchiveError where error == .cancelled {
+                                result = PerItemResult(
+                                    index: index,
+                                    source: source,
+                                    succeeded: nil,
+                                    note: nil,
+                                    failureReason: nil,
+                                    cancelled: true
+                                )
+                            } catch {
+                                result = PerItemResult(
+                                    index: index,
+                                    source: source,
+                                    succeeded: nil,
+                                    note: nil,
+                                    failureReason: error.localizedDescription
+                                )
+                            }
+                        } else {
+                            result = PerItemResult(
+                                index: index,
+                                source: source,
+                                succeeded: nil,
+                                note: nil,
+                                failureReason: "应用已关闭"
+                            )
+                        }
+                        continuation.yield(result)
+                    }
+                    taskBox.set(index: index, task: task)
+                }
+
+                var iterator = stream.makeAsyncIterator()
+                await withTaskCancellationHandler {
+                    while recorded < total {
+                        while !Task.isCancelled && nextIndex < total && runningIndices.count < parallelLimit {
+                            let index = nextIndex
+                            nextIndex += 1
+                            if taskBox.isCancelled(index: index) {
+                                recorded += 1
+                                results.append(PerItemResult(
+                                    index: index,
+                                    source: job.sources[index],
+                                    succeeded: nil,
+                                    note: nil,
+                                    failureReason: nil,
+                                    cancelled: true
+                                ))
+                                if index < group.ids.count {
+                                    group.update(id: group.ids[index], state: .cancelled)
+                                }
+                                continue
+                            }
+                            launch(index)
+                        }
+                        if Task.isCancelled {
+                            while nextIndex < total {
+                                let index = nextIndex
+                                nextIndex += 1
+                                recorded += 1
+                                results.append(PerItemResult(
+                                    index: index,
+                                    source: job.sources[index],
+                                    succeeded: nil,
+                                    note: nil,
+                                    failureReason: nil,
+                                    cancelled: true
+                                ))
+                                if index < group.ids.count {
+                                    group.update(id: group.ids[index], state: .cancelled)
+                                }
+                            }
+                            taskBox.cancelAll()
+                        }
+                        guard recorded < total else { break }
+                        guard let result = await iterator.next() else { break }
+                        recorded += 1
+                        runningIndices.remove(result.index)
+                        taskBox.remove(index: result.index)
+                        results.append(result)
+                        let subtaskID = group.ids[result.index]
+                        if result.cancelled {
+                            group.update(id: subtaskID, state: .cancelled)
+                        } else if result.succeeded != nil {
+                            group.update(id: subtaskID, progress: 1, state: .succeeded)
+                        } else {
+                            group.update(
+                                id: subtaskID,
+                                state: .failed(result.failureReason ?? "")
+                            )
+                        }
+                        let progress = tracker.markCompleted(index: result.index)
+                        let snapshot = tracker.snapshot()
+                        if !Task.isCancelled {
+                            report(progress, "已完成 \(snapshot.completed)/\(max(1, total)) 项")
+                        }
+                    }
+                    continuation.finish()
+                } onCancel: {
+                    taskBox.cancelAll()
+                }
+                if Task.isCancelled { throw CancellationError() }
+
+                results.sort { $0.index < $1.index }
                 var succeeded: [URL] = []
                 var failures: [(source: URL, reason: String)] = []
                 var sourceNotes: [String] = []
-                let total = max(1, job.sources.count)
-                for (index, source) in job.sources.enumerated() {
-                    if Task.isCancelled { throw CancellationError() }
-                    let base = Double(index) / Double(total)
-                    report(base, "准备：\(source.lastPathComponent)")
-                    let snapshot = PackagingSourceScanner.snapshot(source)
-                    let stem = PackagingSheet.renderBaseName(
-                        sources: [source],
-                        settings: job.settings,
-                        presetName: job.presetName
-                    )
-                    let directory: URL
-                    if job.settings.destinationMode == .custom,
-                       !job.settings.customDestinationPath.isEmpty {
-                        directory = URL(fileURLWithPath: job.settings.customDestinationPath, isDirectory: true)
-                    } else {
-                        directory = source.deletingLastPathComponent()
+                var cancelledCount = 0
+                for result in results {
+                    if result.cancelled {
+                        cancelledCount += 1
+                        continue
                     }
-                    try? self.fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
-                    let preferred = directory.appendingPathComponent(
-                        "\(stem).\(job.settings.format.fileExtension)"
-                    )
-                    let destination = OutputPathResolver.uniqueArchiveURL(preferredURL: preferred)
-                    let split: Int64?
-                    switch job.settings.splitMode {
-                    case .none:
-                        split = nil
-                    case .bySize:
-                        split = job.settings.splitSizeBytes
-                    case .byCount:
-                        split = PackagingSourceScanner.splitVolumeSize(
-                            totalBytes: snapshot.totalSize,
-                            count: job.settings.splitCount
-                        )
-                    }
-                    let comment = job.settings.comment.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let request = PackagingRequest(
-                        sources: [source],
-                        destinationURL: destination,
-                        format: job.settings.format,
-                        password: job.settings.format.supportsEncryption && !(job.password ?? "").isEmpty ? job.password : nil,
-                        compressionLevel: job.settings.format == .tar ? .store : job.settings.compressionLevel,
-                        splitVolumeSize: job.settings.format.supportsSplitVolumes ? split : nil,
-                        filterAuxiliaryFiles: job.settings.filterAuxiliaryFiles,
-                        windowsFriendlyNames: job.settings.windowsFriendlyNames || job.settings.filenameCheck == .fix,
-                        excludePatterns: job.excludePatterns,
-                        windowsNameActions: job.windowsNameActions,
-                        archiveComment: job.settings.format == .zip && !comment.isEmpty ? comment : nil,
-                        skipLowYieldCompression: true,
-                        reduceHighLevelMemory: true
-                    )
-                    do {
-                        report(base + 0.05 / Double(total), "启动引擎：\(source.lastPathComponent)")
-                        try await self.engine.create(request, progress: { value, detail in
-                            let overall = (Double(index) + value) / Double(total)
-                            report(min(0.99, overall), detail ?? source.lastPathComponent)
-                        })
+                    if let destination = result.succeeded {
                         succeeded.append(destination)
-                        if job.settings.sourceHandling == .trash {
-                            let note = self.processSourcesAfterPackaging(
-                                snapshots: [snapshot],
-                                moveToTrash: true,
-                                destination: destination
-                            )
-                            if note.contains("未处理") { sourceNotes.append(note) }
-                        }
-                    } catch is CancellationError {
-                        throw CancellationError()
-                    } catch {
-                        failures.append((source, error.localizedDescription))
+                    }
+                    if let note = result.note {
+                        sourceNotes.append(note)
+                    }
+                    if let reason = result.failureReason {
+                        failures.append((result.source, reason))
                     }
                 }
                 report(1, "清理")
                 self.lastPerItemOutcome = PerItemPackagingOutcome(
                     succeeded: succeeded,
                     failures: failures,
-                    sourceNotes: sourceNotes
+                    sourceNotes: sourceNotes,
+                    cancelledCount: cancelledCount
                 )
                 self.lastPerItemFailedSources = failures.map(\.source)
             },
@@ -4057,6 +4439,10 @@ final class AppModel: ObservableObject {
                     let succeeded = outcome?.succeeded ?? []
                     let failures = outcome?.failures ?? []
                     let notes = outcome?.sourceNotes ?? []
+                    let cancelledCount = outcome?.cancelledCount ?? 0
+                    if succeeded.isEmpty && failures.isEmpty && cancelledCount > 0 {
+                        return
+                    }
                     var detailsParts: [String] = []
                     if !failures.isEmpty {
                         detailsParts.append(
@@ -4095,6 +4481,126 @@ final class AppModel: ObservableObject {
             }
         )
         progressTaskIDs.append(taskID)
+    }
+
+    /// 为并行逐项压缩预留不冲突的输出路径，避免同名项目同时写出到同一个压缩包。
+    private func reservePerItemDestination(preferredURL: URL) -> URL {
+        let directory = preferredURL.deletingLastPathComponent()
+        let baseName = preferredURL.deletingPathExtension().lastPathComponent
+        let fileExtension = preferredURL.pathExtension
+        var candidate = preferredURL
+        var index = 2
+        while fileManager.fileExists(atPath: candidate.path)
+            || perItemReservedDestinations.contains(candidate.standardizedFileURL.path) {
+            let name = fileExtension.isEmpty
+                ? "\(baseName) \(index)"
+                : "\(baseName) \(index).\(fileExtension)"
+            candidate = directory.appendingPathComponent(name)
+            index += 1
+        }
+        perItemReservedDestinations.insert(candidate.standardizedFileURL.path)
+        return candidate
+    }
+
+    private func createPerItemArchive(
+        index: Int,
+        source: URL,
+        job: PerItemPackagingJob,
+        tracker: PerItemProgressTracker,
+        report: @escaping ProgressCenter.Report,
+        onItemProgress: (@Sendable (Double, String?) -> Void)? = nil
+    ) async throws -> PerItemResult {
+        if Task.isCancelled { throw CancellationError() }
+        let snapshot = PackagingSourceScanner.snapshot(source)
+        let stem = PackagingSheet.renderBaseName(
+            sources: [source],
+            settings: job.settings,
+            presetName: job.presetName
+        )
+        let directory: URL
+        if job.settings.destinationMode == .custom,
+           !job.settings.customDestinationPath.isEmpty {
+            directory = URL(fileURLWithPath: job.settings.customDestinationPath, isDirectory: true)
+        } else {
+            directory = source.deletingLastPathComponent()
+        }
+        try? fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+        let preferred = directory.appendingPathComponent(
+            "\(stem).\(job.settings.format.fileExtension)"
+        )
+        let destination = reservePerItemDestination(preferredURL: preferred)
+        let split: Int64?
+        switch job.settings.splitMode {
+        case .none:
+            split = nil
+        case .bySize:
+            split = job.settings.splitSizeBytes
+        case .byCount:
+            split = PackagingSourceScanner.splitVolumeSize(
+                totalBytes: snapshot.totalSize,
+                count: job.settings.splitCount
+            )
+        }
+        let comment = job.settings.comment.trimmingCharacters(in: .whitespacesAndNewlines)
+        let request = PackagingRequest(
+            sources: [source],
+            destinationURL: destination,
+            format: job.settings.format,
+            password: job.settings.format.supportsEncryption && !(job.password ?? "").isEmpty ? job.password : nil,
+            compressionLevel: job.settings.format == .tar ? .store : job.settings.compressionLevel,
+            splitVolumeSize: job.settings.format.supportsSplitVolumes ? split : nil,
+            filterAuxiliaryFiles: job.settings.filterAuxiliaryFiles,
+            windowsFriendlyNames: job.settings.windowsFriendlyNames || job.settings.filenameCheck == .fix,
+            excludePatterns: job.excludePatterns,
+            windowsNameActions: job.windowsNameActions,
+            archiveComment: job.settings.format == .zip && !comment.isEmpty ? comment : nil,
+            skipLowYieldCompression: true,
+            reduceHighLevelMemory: true
+        )
+        do {
+            let startDetail = "正在压缩：\(source.lastPathComponent)"
+            onItemProgress?(0, startDetail)
+            report(
+                tracker.update(index: index, value: 0),
+                startDetail
+            )
+            try await engine.create(request, progress: { value, detail in
+                let detailText = detail ?? source.lastPathComponent
+                onItemProgress?(value, detailText)
+                report(
+                    tracker.update(index: index, value: value),
+                    detailText
+                )
+            })
+            var note: String?
+            if job.settings.sourceHandling == .trash {
+                let result = processSourcesAfterPackaging(
+                    snapshots: [snapshot],
+                    moveToTrash: true,
+                    destination: destination
+                )
+                if result.contains("未处理") { note = result }
+            }
+            return PerItemResult(
+                index: index,
+                source: source,
+                succeeded: destination,
+                note: note,
+                failureReason: nil
+            )
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as ArchiveError where error == .cancelled {
+            throw CancellationError()
+        } catch {
+            return PerItemResult(
+                index: index,
+                source: source,
+                succeeded: nil,
+                note: nil,
+                failureReason: error.localizedDescription
+            )
+        }
     }
 
     /// 按原文件处理设置，把成功压缩的源项目移入废纸篓，并返回未处理项及原因。
@@ -4774,6 +5280,31 @@ final class AppModel: ObservableObject {
         return removed
     }
 
+    private func handleInstalledArchive(_ sourceArchive: URL) {
+        let action = UserDefaults.standard.string(forKey: "installArchiveAction") ?? "keep"
+        switch action {
+        case "trash":
+            trashArchiveAfterExtraction(sourceArchive)
+        case "ask":
+            let alert = NSAlert()
+            alert.alertStyle = .informational
+            alert.messageText = "安装完成"
+            alert.informativeText = LF("“%@”已安装成功。要把原安装包移入废纸篓吗？", sourceArchive.lastPathComponent)
+            alert.addButton(withTitle: "保留")
+            alert.addButton(withTitle: "移入废纸篓")
+            if alert.runModal() == .alertSecondButtonReturn {
+                trashArchiveAfterExtraction(sourceArchive)
+            }
+        default:
+            break
+        }
+        let autoClose = UserDefaults.standard.bool(forKey: "installAutoClose")
+        if autoClose,
+           archive?.url.standardizedFileURL == sourceArchive.standardizedFileURL {
+            closeArchive()
+        }
+    }
+
     private func handlePostExtractionArchive(_ archiveURL: URL, succeeded: Bool) {
         guard succeeded else { return }
         let action = ExtractionPreferences.postExtractAction
@@ -4804,6 +5335,17 @@ final class AppModel: ObservableObject {
     private func trashArchiveAfterExtraction(_ url: URL) {
         let path = url.standardizedFileURL.path
         let models = ([AppModel.shared] + WindowRegistry.shared.allModels() + MiniWindowController.shared.allModels)
+        let isRecovered = (archive?.url.standardizedFileURL.path == path && archive?.isRecovered == true)
+            || models.contains {
+                $0.archive?.url.standardizedFileURL.path == path && $0.archive?.isRecovered == true
+            }
+        if isRecovered {
+            alert = AppAlert(
+                title: "已保留原压缩包",
+                message: LF("“%@”是从受损目录恢复出的压缩包，已保留原文件，不会自动移入废纸篓。", url.lastPathComponent)
+            )
+            return
+        }
         for model in models where model.archive?.url.standardizedFileURL.path == path && model.isBusy {
             alert = AppAlert(
                 title: "无法移入废纸篓",
@@ -5351,11 +5893,54 @@ final class AppModel: ObservableObject {
     }
 
     func undoArchiveEdit() {
+        if isDraftArchive {
+            performDraftHistorySwap(isUndo: true)
+            return
+        }
         performHistorySwap(isUndo: true, actionName: "撤销")
     }
 
     func redoArchiveEdit() {
+        if isDraftArchive {
+            performDraftHistorySwap(isUndo: false)
+            return
+        }
         performHistorySwap(isUndo: false, actionName: "重做")
+    }
+
+    private func performDraftHistorySwap(isUndo: Bool) {
+        guard isDraftArchive, !isBusy, let archive else { return }
+        let snapshot: DraftEditSnapshot?
+        if isUndo {
+            snapshot = draftUndoStack.popLast()
+        } else {
+            snapshot = draftRedoStack.popLast()
+        }
+        guard let snapshot else { return }
+        let current = DraftEditSnapshot(
+            entries: archive.entries,
+            sources: draftEntrySources,
+            selection: selection,
+            currentPath: currentPath
+        )
+        if isUndo {
+            draftRedoStack.append(current)
+        } else {
+            draftUndoStack.append(current)
+        }
+        draftEntrySources = snapshot.sources
+        pendingCreatePaths = Set(snapshot.entries.map(\.id))
+        self.archive = ArchiveContents(
+            url: draftPlaceholderURL(),
+            entries: snapshot.entries,
+            formatName: "ZIP（待创建）"
+        )
+        selection = snapshot.selection.filter { id in
+            snapshot.entries.contains { $0.id == id }
+        }
+        currentPath = snapshot.currentPath
+        hoverPreviewCache = [:]
+        previewFileCache = [:]
     }
 
     private func performHistorySwap(isUndo: Bool, actionName: String) {
@@ -5442,6 +6027,8 @@ final class AppModel: ObservableObject {
             title: title,
             work: { [weak self] report in
                 guard let self else { return }
+                report(0, "准备云端文件")
+                try await self.ensureCloudFileAvailable(originalURL)
                 report(0, "准备")
                 try self.fileManager.copyItem(at: originalURL, to: temporaryURL)
                 try? self.fileManager.copyItem(at: originalURL, to: snapshotURL)
@@ -5583,6 +6170,7 @@ final class AppModel: ObservableObject {
     private var packagingDestinationHint: URL?
     private var lastPerItemJob: PerItemPackagingJob?
     private var lastPerItemFailedSources: [URL] = []
+    private var perItemReservedDestinations: Set<String> = []
     private var lastPerItemOutcome: PerItemPackagingOutcome?
 
     private func extractToCache(
@@ -5892,8 +6480,7 @@ final class AppModel: ObservableObject {
                         Task { await self.installApplication(from: app, cleanup: staging, sourceArchive: archive.url) }
                     } else if let pkg = self.findPackage(in: staging) {
                         Task {
-                            await self.installPackage(at: pkg)
-                            try? self.fileManager.removeItem(at: staging)
+                            await self.installPackage(at: pkg, cleanup: staging, sourceArchive: archive.url)
                         }
                     } else {
                         self.alert = AppAlert(title: "无法安装", message: "没有在所选项目中找到 .app 应用或 .pkg 安装包。")
@@ -5926,7 +6513,53 @@ final class AppModel: ObservableObject {
 
     func shareSourceArchive() {
         guard let archive else { return }
-        NSSharingService(named: .sendViaAirDrop)?.perform(withItems: [archive.url])
+        shareFiles([archive.url], anchorView: WindowActions.targetWindow?.contentView)
+    }
+
+    func shareSelectedEntries() {
+        guard let archive, !selectedEntries.isEmpty else { return }
+        if !(isIndexing && !isArchiveFullyIndexed), isArchiveFullyLocked {
+            presentEncryptedUnlockPrompt { [weak self] in
+                self?.shareSelectedEntries()
+            }
+            return
+        }
+        guard confirmRecoveryPreviewIfNeeded(for: archive) else { return }
+        let entries = selectedEntries
+        Task {
+            do {
+                var urls: [URL] = []
+                for entry in entries {
+                    let directory = try await extractToCachePromptingIfNeeded(
+                        entry: entry,
+                        archive: archive,
+                        purpose: "Share"
+                    )
+                    if let url = findExtractedItem(for: entry, in: directory) {
+                        urls.append(url)
+                    }
+                }
+                guard !urls.isEmpty else { return }
+                shareFiles(urls, anchorView: WindowActions.targetWindow?.contentView)
+            } catch {
+                present(error: error)
+            }
+        }
+    }
+
+    private func shareFiles(_ urls: [URL], anchorView: NSView?) {
+        guard !urls.isEmpty else { return }
+        let picker = NSSharingServicePicker(items: urls)
+        sharingPicker = picker
+        if let view = anchorView {
+            picker.show(
+                relativeTo: NSRect(x: view.bounds.midX, y: view.bounds.midY, width: 1, height: 1),
+                of: view,
+                preferredEdge: .minY
+            )
+        } else {
+            picker.show(relativeTo: .zero, of: NSApp.mainWindow?.contentView ?? NSView(), preferredEdge: .minY)
+        }
     }
 
     func removeRecentArchive(_ url: URL) {
@@ -5993,11 +6626,8 @@ final class AppModel: ObservableObject {
                 case .success:
                     OneZipNotifier.shared.operationCompleted(title: "安装完成", message: appName)
                     self.alert = AppAlert(title: "安装完成", message: "“\(appName)”已安装到“应用程序”。")
-                    if let sourceArchive, sourceArchive != appURL {
-                        self.handlePostExtractionArchive(sourceArchive, succeeded: true)
-                        if ExtractionPreferences.autoClose {
-                            self.closeArchive()
-                        }
+                    if let sourceArchive, sourceArchive != appURL, sourceArchive.isFileURL {
+                        self.handleInstalledArchive(sourceArchive)
                     }
                 case .failure(let error):
                     ErrorDetailsDialog.show(
@@ -6014,13 +6644,16 @@ final class AppModel: ObservableObject {
         progressTaskIDs.append(taskID)
     }
 
-    func installPackage(at pkgURL: URL) async {
+    func installPackage(at pkgURL: URL, cleanup: URL? = nil, sourceArchive: URL? = nil) async {
         let alert = NSAlert()
         alert.messageText = "安装软件包“\(pkgURL.lastPathComponent)”？"
         alert.informativeText = "PKG 安装包会调用 macOS 系统安装器，可能需要管理员密码。"
         alert.addButton(withTitle: "继续安装")
         alert.addButton(withTitle: "取消")
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        guard alert.runModal() == .alertFirstButtonReturn else {
+            if let cleanup { try? fileManager.removeItem(at: cleanup) }
+            return
+        }
         operation = OperationState(title: "正在安装软件包", isRunning: true)
         let taskID = ProgressCenter.shared.enqueue(
             title: "安装 \(pkgURL.lastPathComponent)",
@@ -6034,9 +6667,13 @@ final class AppModel: ObservableObject {
                 guard let self else { return }
                 self.operation = OperationState()
                 self.progressTaskIDs.removeAll { $0 == id }
+                if let cleanup { try? self.fileManager.removeItem(at: cleanup) }
                 switch result {
                 case .success:
                     self.alert = AppAlert(title: "安装完成", message: "软件包“\(pkgURL.lastPathComponent)”已安装。")
+                    if let sourceArchive, sourceArchive != pkgURL, sourceArchive.isFileURL {
+                        self.handleInstalledArchive(sourceArchive)
+                    }
                 case .failure(let error):
                     ErrorDetailsDialog.show(
                         title: "安装失败",
@@ -6528,6 +7165,14 @@ final class AppModel: ObservableObject {
             }
             index += 1
         }
+    }
+
+    /// 当前可清理的预览/临时缓存占用（不含缩略图和诊断日志）。
+    func temporaryCacheUsage() -> Int64 {
+        let thumbnailPrefix = cacheRoot.appendingPathComponent("Thumbnails").path + "/"
+        return cacheFiles(in: cacheRoot)
+            .filter { !$0.path.hasPrefix(thumbnailPrefix) }
+            .reduce(Int64(0)) { $0 + cacheFileSize($1) }
     }
 
     func clearPreviewCache() {

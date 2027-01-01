@@ -5,8 +5,22 @@ final class FinderSync: FIFinderSync {
     private let archiveExtensions: Set<String> = [
         "zip", "zipx", "7z", "rar", "cbr", "tar", "tgz", "tbz", "tbz2",
         "txz", "gz", "gzip", "bz2", "bzip2", "xz", "lzma", "lz", "jar",
-        "apk", "cab", "cpio", "arj", "lha", "lzh", "xar", "rpm", "msi", "pkg"
+        "apk", "cab", "cpio", "arj", "lha", "lzh", "xar", "rpm", "msi",
+        "pkg", "exe", "swf", "war", "itz", "iso", "dmg", "wim", "swm",
+        "esd", "lz4", "zst", "tzst", "tzstd", "cbz", "cbt", "cb7", "ear",
+        "epub", "xpi", "nupkg", "whl", "ipa", "vsix", "appx", "odt", "ods", "odp"
     ]
+
+    private func isArchiveURL(_ url: URL) -> Bool {
+        let ext = url.pathExtension.lowercased()
+        if archiveExtensions.contains(ext) { return true }
+        if ext.count == 3, ext.allSatisfy(\.isNumber), ext != "000" { return true }
+        if ext.count == 3, let first = ext.first, first == "z" || first == "r",
+           let number = Int(ext.dropFirst()), (0...99).contains(number) {
+            return true
+        }
+        return false
+    }
 
     private struct MenuNode: Decodable {
         let id: String
@@ -31,13 +45,15 @@ final class FinderSync: FIFinderSync {
         switch menuKind {
         case .contextualMenuForItems:
             urls = selected
-            let allArchives = !urls.isEmpty && urls.allSatisfy {
-                archiveExtensions.contains($0.pathExtension.lowercased())
-            }
+            let allArchives = !urls.isEmpty && urls.allSatisfy(isArchiveURL)
             scene = allArchives ? "archives" : "files"
         case .contextualMenuForContainer, .toolbarItemMenu:
             urls = selected.isEmpty ? target.map { [$0] } ?? [] : selected
-            scene = selected.isEmpty ? "container" : "files"
+            if selected.isEmpty {
+                scene = "container"
+            } else {
+                scene = selected.allSatisfy(isArchiveURL) ? "archives" : "files"
+            }
         case .contextualMenuForSidebar:
             return nil
         @unknown default:
@@ -45,21 +61,23 @@ final class FinderSync: FIFinderSync {
         }
         guard !urls.isEmpty else { return nil }
 
+        // 文件夹空白处场景：解压/检验类动作用于当前文件夹里的压缩包；压缩类动作仍作用于文件夹本身。
+        let selectedArchives = scene == "container"
+            ? archivesInsideFolders(urls)
+            : urls.filter(isArchiveURL)
+
         let menu = NSMenu(title: "OneZip")
         menu.autoenablesItems = false
         // 已经自定义过菜单（配置文件存在）时，只按配置生成；配置里没有条目就不显示菜单，
         // 不能回落到内置默认菜单，否则用户把条目全删了菜单还会冒出来。
         if let config = loadConfigOrNil() {
             for node in config[scene] ?? [] {
-                append(node, to: menu, urls: urls)
+                append(node, to: menu, urls: urls, archives: selectedArchives)
             }
             return menu.items.isEmpty ? nil : menu
         }
 
         // 没有自定义配置时的默认菜单。
-        let selectedArchives = urls.filter {
-            archiveExtensions.contains($0.pathExtension.lowercased())
-        }
         if !selectedArchives.isEmpty {
             menu.addItem(menuItem(title: "用 OneZip 浏览", action: #selector(browseWithOneZip(_:)), urls: selectedArchives))
             menu.addItem(menuItem(title: "快速解压到当前目录", action: #selector(quickExtractWithOneZip(_:)), urls: selectedArchives))
@@ -70,6 +88,25 @@ final class FinderSync: FIFinderSync {
         menu.addItem(menuItem(title: "发送到 OneZip 压缩", action: #selector(compressWithOneZip(_:)), urls: urls))
         menu.addItem(menuItem(title: "为每个项目分别创建压缩包", action: #selector(compressEachWithOneZip(_:)), urls: urls))
         return menu
+    }
+
+    private func archivesInsideFolders(_ urls: [URL]) -> [URL] {
+        let fm = FileManager.default
+        var result: [URL] = []
+        for url in urls {
+            var isDirectory: ObjCBool = false
+            guard fm.fileExists(atPath: url.path, isDirectory: &isDirectory),
+                  isDirectory.boolValue else { continue }
+            let items = (try? fm.contentsOfDirectory(
+                at: url,
+                includingPropertiesForKeys: nil,
+                options: [.skipsHiddenFiles]
+            )) ?? []
+            result.append(contentsOf: items.filter(isArchiveURL).sorted {
+                $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending
+            })
+        }
+        return result
     }
 
     private func loadEnabled() -> Bool {
@@ -95,7 +132,7 @@ final class FinderSync: FIFinderSync {
         return decoded
     }
 
-    private func append(_ node: MenuNode, to menu: NSMenu, urls: [URL]) {
+    private func append(_ node: MenuNode, to menu: NSMenu, urls: [URL], archives: [URL]) {
         if node.action == "separator" {
             menu.addItem(.separator())
             return
@@ -105,14 +142,13 @@ final class FinderSync: FIFinderSync {
             let submenu = NSMenu(title: node.title)
             submenu.autoenablesItems = false
             for child in children {
-                append(child, to: submenu, urls: urls)
+                append(child, to: submenu, urls: urls, archives: archives)
             }
             item.submenu = submenu
             menu.addItem(item)
             return
         }
         guard let action = node.action else { return }
-        let archives = urls.filter { archiveExtensions.contains($0.pathExtension.lowercased()) }
         switch action {
         case "browse":
             guard !archives.isEmpty else { return }
@@ -137,6 +173,7 @@ final class FinderSync: FIFinderSync {
         case "compress-each":
             menu.addItem(menuItem(title: node.title, action: #selector(compressEachWithOneZip(_:)), urls: urls))
         case "extract-common":
+            guard !archives.isEmpty else { return }
             let dirs = commonDirectories()
             let item = NSMenuItem(title: node.title, action: nil, keyEquivalent: "")
             let submenu = NSMenu(title: node.title)
@@ -146,7 +183,7 @@ final class FinderSync: FIFinderSync {
                 submenu.addItem(menuItem(
                     title: title,
                     action: #selector(extractToCommonWithOneZip(_:)),
-                    urls: urls,
+                    urls: archives,
                     extra: String(index)
                 ))
             }
@@ -180,18 +217,20 @@ final class FinderSync: FIFinderSync {
     }
 
     @objc private func quickExtractWithOneZip(_ sender: NSMenuItem) {
-        let list = urls(from: sender).filter {
-            archiveExtensions.contains($0.pathExtension.lowercased())
-        }
+        let list = urls(from: sender).filter(isArchiveURL)
         openURLScheme("quick-extract", urls: list)
     }
 
     @objc private func quickExtractToWithOneZip(_ sender: NSMenuItem) {
-        openURLScheme("quick-extract-to", urls: urls(from: sender))
+        let list = urls(from: sender).filter(isArchiveURL)
+        guard !list.isEmpty else { return }
+        openURLScheme("quick-extract-to", urls: list)
     }
 
     @objc private func verifyWithOneZip(_ sender: NSMenuItem) {
-        openURLScheme("verify", urls: urls(from: sender))
+        let list = urls(from: sender).filter(isArchiveURL)
+        guard !list.isEmpty else { return }
+        openURLScheme("verify", urls: list)
     }
 
     @objc private func compressWithOneZip(_ sender: NSMenuItem) {
@@ -216,9 +255,11 @@ final class FinderSync: FIFinderSync {
 
     @objc private func extractToCommonWithOneZip(_ sender: NSMenuItem) {
         let payload = sender.representedObject as? MenuPayload
+        let list = (payload?.urls ?? selectedURLs()).filter(isArchiveURL)
+        guard !list.isEmpty else { return }
         openURLScheme(
             "extract-common",
-            urls: payload?.urls ?? selectedURLs(),
+            urls: list,
             extra: payload?.extra
         )
     }

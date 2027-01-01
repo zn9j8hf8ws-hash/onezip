@@ -54,6 +54,7 @@ public final class OneZipLocalization: @unchecked Sendable {
             ("^“(.+)”移入废纸篓失败。$", "Failed to move “$1” to the Trash."),
             ("^成功 (\\d+) 个，失败 (\\d+) 个，跳过 (\\d+) 个。?$", "Succeeded: $1, failed: $2, skipped: $3."),
             ("^已创建 (\\d+) 个压缩包$", "Created $1 archives"),
+            ("^已完成 (\\d+)/(\\d+) 项$", "Completed $1/$2 items"),
             ("^成功 (\\d+) 个，失败 (\\d+) 个；已成功的压缩包已保留。$", "Succeeded: $1, failed: $2; successful archives were kept."),
             ("^最多可连续打开 (\\d+) 层嵌套压缩包，请先提取或返回上一层。$", "You can open up to $1 nested archive levels. Extract this archive or go back first."),
             ("^正在添加 (\\d+) 个项目$", "Adding $1 items"),

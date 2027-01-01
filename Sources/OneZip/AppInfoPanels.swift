@@ -3,6 +3,12 @@ import Foundation
 
 @MainActor
 enum AppInfoPanels {
+    /// 打开项目反馈入口，由系统浏览器处理。
+    static func openFeedback() {
+        guard let url = URL(string: "https://github.com/zn9j8hf8ws-hash/onezip/issues/new") else { return }
+        NSWorkspace.shared.open(url)
+    }
+
     static func showShortcuts() {
         let alert = NSAlert()
         alert.messageText = "OneZip 快捷键"

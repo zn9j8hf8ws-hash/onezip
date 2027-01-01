@@ -251,7 +251,7 @@ struct FinderMenuEditorView: View {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("当前菜单（可拖动排序）").font(.caption).foregroundStyle(.secondary)
                     List(selection: $selection) {
-                        ForEach(nodes) { node in
+                        ForEach(Array(nodes.enumerated()), id: \.element.id) { index, node in
                             HStack {
                                 if node.isSeparator {
                                     Text("──────── 分隔线").foregroundStyle(.secondary)
@@ -262,8 +262,14 @@ struct FinderMenuEditorView: View {
                                     Image(systemName: FinderMenuActionDefinition.all.first(where: { $0.id == node.action })?.systemImage ?? "menubar.rectangle")
                                     Text(node.title)
                                 }
+                                Spacer(minLength: 0)
                             }
+                            .contentShape(Rectangle())
                             .tag(node.id)
+                            .draggable("node:\(node.id)")
+                            .dropDestination(for: String.self) { items, _ in
+                                handleDrop(items, at: index)
+                            }
                         }
                         .onMove { source, destination in
                             var copy = nodes
@@ -296,7 +302,8 @@ struct FinderMenuEditorView: View {
                 .frame(maxWidth: .infinity)
 
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("可用项目（点击添加）").font(.caption).foregroundStyle(.secondary)
+                    Text("可用项目（点击添加，或拖入左侧；把左侧项目拖到这里可移除）")
+                        .font(.caption).foregroundStyle(.secondary)
                     ScrollView {
                         VStack(alignment: .leading, spacing: 4) {
                             ForEach(FinderMenuActionDefinition.all) { item in
@@ -307,10 +314,21 @@ struct FinderMenuEditorView: View {
                                         .frame(maxWidth: .infinity, alignment: .leading)
                                 }
                                 .buttonStyle(.borderless)
+                                .draggable("action:\(item.id)")
                             }
                         }
                     }
                     .frame(height: 250)
+                    .dropDestination(for: String.self) { items, _ in
+                        guard let payload = items.first, payload.hasPrefix("node:") else { return false }
+                        let id = String(payload.dropFirst("node:".count))
+                        guard let index = nodes.firstIndex(where: { $0.id == id }) else { return false }
+                        var copy = nodes
+                        copy.remove(at: index)
+                        store.scenes[scene] = copy
+                        if selection == id { selection = nil }
+                        return true
+                    }
                 }
                 .frame(width: 230)
             }
@@ -355,5 +373,36 @@ struct FinderMenuEditorView: View {
         } message: {
             Text("三个场景的自定义菜单都会恢复为默认项。")
         }
+    }
+
+    private func handleDrop(_ items: [String], at index: Int) -> Bool {
+        guard let payload = items.first else { return false }
+        var copy = nodes
+        if payload.hasPrefix("action:") {
+            let action = String(payload.dropFirst("action:".count))
+            guard FinderMenuActionDefinition.all.contains(where: { $0.id == action }) else { return false }
+            let insertion = min(max(0, index), copy.count)
+            copy.insert(FinderMenuConfigStore.node(action), at: insertion)
+            store.scenes[scene] = copy
+            return true
+        }
+        if payload.hasPrefix("node:") {
+            let id = String(payload.dropFirst("node:".count))
+            guard let from = copy.firstIndex(where: { $0.id == id }) else { return false }
+            guard from != index else { return false }
+            let moved = copy.remove(at: from)
+            let insertion = min(max(0, index), copy.count)
+            copy.insert(moved, at: insertion)
+            store.scenes[scene] = copy
+            return true
+        }
+        return false
+    }
+}
+
+struct FinderMenuEditorView_Previews: PreviewProvider {
+    static var previews: some View {
+        FinderMenuEditorView()
+            .frame(width: 820, height: 600)
     }
 }

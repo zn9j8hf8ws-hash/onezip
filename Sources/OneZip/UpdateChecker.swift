@@ -151,8 +151,26 @@ final class UpdateChecker: NSObject, ObservableObject {
 
     private static let lastCheckKey = "updateLastCheckAt"
     private static let lastNotifiedKey = "updateLastNotifiedVersion"
-    private static let sevenDays: TimeInterval = 7 * 24 * 60 * 60
     private static let failureRetryInterval: TimeInterval = 30 * 60
+
+    /// 自动检查间隔（天）：0 表示仅手动检查；默认 7 天。
+    private var automaticCheckInterval: TimeInterval? {
+        let days: Int
+        if UserDefaults.standard.object(forKey: "updateCheckIntervalDays") != nil {
+            days = UserDefaults.standard.integer(forKey: "updateCheckIntervalDays")
+        } else {
+            days = 7
+        }
+        guard days > 0 else { return nil }
+        return TimeInterval(max(1, min(days, 30))) * 24 * 60 * 60
+    }
+
+    func rescheduleAutomaticChecks() {
+        dueTimer?.invalidate()
+        dueTimer = nil
+        guard started else { return }
+        checkIfDue()
+    }
 
     let currentVersion: String
 
@@ -270,7 +288,12 @@ final class UpdateChecker: NSObject, ObservableObject {
             performCheck(isAutomatic: true)
             return
         }
-        if let last = lastCheckDate, now.timeIntervalSince(last) < Self.sevenDays {
+        guard let interval = automaticCheckInterval else {
+            dueTimer?.invalidate()
+            dueTimer = nil
+            return
+        }
+        if let last = lastCheckDate, now.timeIntervalSince(last) < interval {
             scheduleNextAutomaticCheck()
             return
         }
@@ -283,10 +306,14 @@ final class UpdateChecker: NSObject, ObservableObject {
         let interval: TimeInterval
         if let retryDate {
             interval = max(1, retryDate.timeIntervalSince(now))
-        } else if let last = lastCheckDate {
-            interval = max(60, Self.sevenDays - now.timeIntervalSince(last))
+        } else if let checkInterval = automaticCheckInterval {
+            if let last = lastCheckDate {
+                interval = max(60, checkInterval - now.timeIntervalSince(last))
+            } else {
+                interval = checkInterval
+            }
         } else {
-            interval = Self.sevenDays
+            return
         }
         dueTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: false) { [weak self] _ in
             Task { @MainActor in self?.checkIfDue() }

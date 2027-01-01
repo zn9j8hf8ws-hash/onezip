@@ -50,6 +50,11 @@ struct BrowserChromeHeader: View {
                     .foregroundStyle(OneZipTheme.accentText)
                     .lineLimit(1)
                     .truncationMode(.middle)
+                    .overlay {
+                        if let url = model.commandDraggableArchiveURL {
+                            CommandArchiveDragOverlay(fileURL: url)
+                        }
+                    }
 
                 if model.archive?.isEncrypted == true {
                     Button {

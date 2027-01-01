@@ -511,6 +511,11 @@ struct MiniRootView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(Rectangle())
+            .overlay {
+                if let url = model.commandDraggableArchiveURL {
+                    CommandArchiveDragOverlay(fileURL: url)
+                }
+            }
         default:
             EmptyView()
         }

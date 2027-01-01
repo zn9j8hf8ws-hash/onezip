@@ -48,6 +48,57 @@ private final class ProgressReportCoalescer: @unchecked Sendable {
     }
 }
 
+enum ProgressSubtaskState: Equatable {
+    case waiting
+    case running
+    case succeeded
+    case failed(String)
+    case cancelled
+}
+
+struct ProgressSubtask: Identifiable, Equatable {
+    let id: UUID
+    var title: String
+    var detail: String?
+    var progress: Double?
+    var state: ProgressSubtaskState = .waiting
+}
+
+/// 逐项压缩等批量任务的子任务控制器：每一项可单独更新进度和取消。
+@MainActor
+final class ProgressSubtaskGroup {
+    private weak var center: ProgressCenter?
+    private var taskID: UUID?
+    private(set) var ids: [UUID] = []
+
+    fileprivate func attach(center: ProgressCenter, taskID: UUID, titles: [String]) {
+        self.center = center
+        self.taskID = taskID
+        ids = center.installSubtasks(taskID: taskID, titles: titles)
+    }
+
+    func update(
+        id: UUID,
+        progress: Double? = nil,
+        detail: String? = nil,
+        state: ProgressSubtaskState? = nil
+    ) {
+        guard let center, let taskID else { return }
+        center.updateSubtask(
+            taskID: taskID,
+            subtaskID: id,
+            progress: progress,
+            detail: detail,
+            state: state
+        )
+    }
+
+    func setCancelHandler(id: UUID, handler: @escaping @MainActor () -> Void) {
+        guard let center, let taskID else { return }
+        center.setSubtaskCancelHandler(taskID: taskID, subtaskID: id, handler: handler)
+    }
+}
+
 /// 全局任务中心：串行执行任务队列，并把进度同步给进度窗口 / 胶囊。
 @MainActor
 final class ProgressCenter: ObservableObject {
@@ -66,6 +117,7 @@ final class ProgressCenter: ObservableObject {
         var detail: String?
         var progress: Double?
         var state: TaskState
+        var subtasks: [ProgressSubtask] = []
     }
 
     typealias Report = @Sendable (Double?, String?) -> Void
@@ -88,11 +140,19 @@ final class ProgressCenter: ObservableObject {
     }
 
     private var jobs: [UUID: Job] = [:]
+    private var subtaskCancelHandlers: [UUID: [UUID: @MainActor () -> Void]] = [:]
     private var activeTaskID: UUID?
     private var activeHandle: Task<Void, Never>?
     private var removalTasks: [UUID: Task<Void, Never>] = [:]
     private var hideTask: Task<Void, Never>?
     var quitWhenFinished = false
+    @Published var isWindowHidden = false
+
+    /// 允许在任务运行中关闭进度窗口；任务继续执行，新任务入队时自动重新显示。
+    func hideWindow() {
+        isWindowHidden = true
+        ProgressWindowController.shared.sync()
+    }
 
     var runningTask: ProgressTask? {
         tasks.first { $0.state == .running }
@@ -134,6 +194,7 @@ final class ProgressCenter: ObservableObject {
     ) -> UUID {
         hideTask?.cancel()
         hideTask = nil
+        isWindowHidden = false
         let task = ProgressTask(
             id: UUID(),
             title: title,
@@ -145,6 +206,79 @@ final class ProgressCenter: ObservableObject {
         jobs[task.id] = Job(title: title, work: work, completion: completion)
         startNextIfNeeded()
         return task.id
+    }
+
+    /// 用于逐项压缩：同一个主进度任务下显示每一项的子任务进度，并可单独取消。
+    @discardableResult
+    func enqueueWithSubtasks(
+        title: String,
+        subtaskTitles: [String],
+        work: @escaping @MainActor (_ report: @escaping Report, _ subtasks: ProgressSubtaskGroup) async throws -> Void,
+        completion: @escaping Completion = { _, _ in }
+    ) -> UUID {
+        let group = ProgressSubtaskGroup()
+        let taskID = enqueue(
+            title: title,
+            work: { report in
+                try await work(report, group)
+            },
+            completion: completion
+        )
+        group.attach(center: self, taskID: taskID, titles: subtaskTitles)
+        return taskID
+    }
+
+    fileprivate func installSubtasks(taskID: UUID, titles: [String]) -> [UUID] {
+        let subtasks = titles.map { ProgressSubtask(id: UUID(), title: $0) }
+        update(taskID) { $0.subtasks = subtasks }
+        return subtasks.map(\.id)
+    }
+
+    fileprivate func setSubtaskCancelHandler(
+        taskID: UUID,
+        subtaskID: UUID,
+        handler: @escaping @MainActor () -> Void
+    ) {
+        subtaskCancelHandlers[taskID, default: [:]][subtaskID] = handler
+    }
+
+    fileprivate func updateSubtask(
+        taskID: UUID,
+        subtaskID: UUID,
+        progress: Double? = nil,
+        detail: String? = nil,
+        state: ProgressSubtaskState? = nil
+    ) {
+        guard let taskIndex = tasks.firstIndex(where: { $0.id == taskID }),
+              let subIndex = tasks[taskIndex].subtasks.firstIndex(where: { $0.id == subtaskID }) else {
+            return
+        }
+        let currentState = tasks[taskIndex].subtasks[subIndex].state
+        switch currentState {
+        case .succeeded, .failed, .cancelled:
+            return
+        case .waiting, .running:
+            break
+        }
+        if let progress { tasks[taskIndex].subtasks[subIndex].progress = max(0, min(1, progress)) }
+        if let detail { tasks[taskIndex].subtasks[subIndex].detail = detail }
+        if let state { tasks[taskIndex].subtasks[subIndex].state = state }
+        ProgressWindowController.shared.sync()
+    }
+
+    func cancelSubtask(taskID: UUID, subtaskID: UUID) {
+        guard let task = tasks.first(where: { $0.id == taskID }),
+              let subtask = task.subtasks.first(where: { $0.id == subtaskID }) else {
+            return
+        }
+        switch subtask.state {
+        case .succeeded, .failed, .cancelled:
+            return
+        case .waiting, .running:
+            break
+        }
+        updateSubtask(taskID: taskID, subtaskID: subtaskID, state: .cancelled)
+        subtaskCancelHandlers[taskID]?[subtaskID]?()
     }
 
     private func startNextIfNeeded() {
@@ -197,6 +331,7 @@ final class ProgressCenter: ObservableObject {
 
     private func finish(id: UUID, result: Result<Void, Error>) {
         let job = jobs.removeValue(forKey: id)
+        subtaskCancelHandlers.removeValue(forKey: id)
         activeTaskID = nil
         activeHandle = nil
         switch result {
@@ -296,6 +431,7 @@ final class ProgressCenter: ObservableObject {
         guard let task = tasks.first(where: { $0.id == id }) else { return }
         if task.state == .waiting {
             let job = jobs.removeValue(forKey: id)
+            subtaskCancelHandlers.removeValue(forKey: id)
             tasks.removeAll { $0.id == id }
             job?.completion(id, .failure(CancellationError()))
             ProgressWindowController.shared.sync()
@@ -412,7 +548,8 @@ final class ProgressWindowController: NSObject {
 
     func sync() {
         let center = ProgressCenter.shared
-        let shouldShow = !center.tasks.isEmpty
+        let shouldShow = !center.isWindowHidden
+            && !center.tasks.isEmpty
             && (center.activeCount > 0 || center.failedCount > 0)
         guard shouldShow else {
             panel?.orderOut(nil)
@@ -627,6 +764,17 @@ struct ProgressWindowView: View {
             }
             .buttonStyle(.plain)
             .help("收起为胶囊")
+            Button {
+                center.hideWindow()
+            } label: {
+                Image(systemName: "xmark.circle")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 22, height: 22)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("关闭进度窗口（任务继续）")
         }
     }
 
@@ -650,6 +798,82 @@ struct ProgressWindowView: View {
             ProgressView(value: max(0, min(task.progress ?? 0, 1)))
                 .progressViewStyle(.linear)
                 .tint(OneZipTheme.accent)
+            if !task.subtasks.isEmpty {
+                if task.subtasks.count > 5 {
+                    ScrollView(.vertical, showsIndicators: true) {
+                        subtaskRows(task)
+                    }
+                    .frame(maxHeight: 118)
+                } else {
+                    subtaskRows(task)
+                }
+            }
+        }
+    }
+
+    private func subtaskRows(_ task: ProgressCenter.ProgressTask) -> some View {
+        VStack(spacing: 2) {
+            ForEach(task.subtasks) { subtask in
+                HStack(spacing: 5) {
+                    subtaskIcon(subtask.state)
+                    Text(subtask.title)
+                        .font(.system(size: 10))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer(minLength: 4)
+                    if subtask.state == .running {
+                        Text(percentText(subtask.progress))
+                            .font(.system(size: 9))
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+                    if subtask.state == .waiting || subtask.state == .running {
+                        Button {
+                            center.cancelSubtask(taskID: task.id, subtaskID: subtask.id)
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 8, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 16, height: 16)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("取消")
+                    }
+                }
+                .padding(.horizontal, 4)
+                .padding(.vertical, 2)
+                .background(
+                    Color.primary.opacity(0.04),
+                    in: RoundedRectangle(cornerRadius: 5)
+                )
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func subtaskIcon(_ state: ProgressSubtaskState) -> some View {
+        switch state {
+        case .waiting:
+            Image(systemName: "circle")
+                .font(.system(size: 9))
+                .foregroundStyle(.secondary)
+        case .running:
+            Image(systemName: "arrow.down.circle.fill")
+                .font(.system(size: 9))
+                .foregroundStyle(OneZipTheme.accent)
+        case .succeeded:
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 9))
+                .foregroundStyle(.green)
+        case .failed:
+            Image(systemName: "exclamationmark.circle.fill")
+                .font(.system(size: 9))
+                .foregroundStyle(.orange)
+        case .cancelled:
+            Image(systemName: "minus.circle")
+                .font(.system(size: 9))
+                .foregroundStyle(.secondary)
         }
     }
 
