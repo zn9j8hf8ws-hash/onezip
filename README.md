@@ -6,7 +6,7 @@
 
 - 语言 / 框架：Swift、SwiftUI + AppKit（含内置 C 库 `CLibdeflate`）
 - 最低系统：macOS 14 Sonoma
-- 当前版本：1.1.1（Build 27）
+- 当前版本：1.1.2（Build 28）
 - 架构：仅 Apple Silicon（arm64），不提供 Intel 版本
 - 界面语言：简体中文、英文（跟随系统、简体中文、English 三档，切换后重启生效）
 - 定位：个人使用、非商业发布，无内购、无试用计时、无功能锁
