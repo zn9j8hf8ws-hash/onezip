@@ -115,12 +115,22 @@ enum NativeZIPExtractor {
                 return true
             }
 
+            // 给并发解压加一个总工作集预算，避免多个高压缩比大文件同时展开把内存顶到 1GB 以上；
+            // 普通小文件的单文件工作集很小，并发数不会受影响。
+            let memoryBudget: UInt64 = 256 * 1024 * 1024
+            let maxEntryWorkingBytes = renamedFiles.reduce(UInt64(0)) { current, entry in
+                let (sum, overflow) = entry.compressedSize.addingReportingOverflow(entry.uncompressedSize)
+                return max(current, overflow ? UInt64.max : sum)
+            }
+            let cappedEntryBytes = min(max(maxEntryWorkingBytes, 1), memoryBudget)
+            let memoryLimitedWorkers = max(1, Int(memoryBudget / cappedEntryBytes))
             let workerCount = max(
                 1,
                 min(
                     concurrency > 0 ? concurrency : ProcessInfo.processInfo.activeProcessorCount,
                     ProcessInfo.processInfo.activeProcessorCount,
-                    renamedFiles.count
+                    renamedFiles.count,
+                    memoryLimitedWorkers
                 )
             )
             let progressState = ProgressState(total: totalBytes, progress: progress)

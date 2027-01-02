@@ -1,55 +1,76 @@
 import Foundation
 
-public enum BatchRenameCaseStyle: String, CaseIterable, Sendable {
-    case unchanged
-    case lowercase
-    case uppercase
-    case capitalized
+public enum BatchRenameMode: String, CaseIterable, Sendable {
+    case format
+    case replace
+    case add
 
     public var title: String {
         switch self {
-        case .unchanged: return "保持原样"
-        case .lowercase: return "小写"
-        case .uppercase: return "大写"
-        case .capitalized: return "首字母大写"
+        case .format: return "格式"
+        case .replace: return "替换文本"
+        case .add: return "添加文本"
+        }
+    }
+}
+
+public enum BatchRenameNameFormat: String, CaseIterable, Sendable {
+    case nameAndIndex
+    case name
+    case index
+
+    public var title: String {
+        switch self {
+        case .nameAndIndex: return "名称和索引"
+        case .name: return "名称"
+        case .index: return "索引"
+        }
+    }
+}
+
+public enum BatchRenamePosition: String, CaseIterable, Sendable {
+    case before
+    case after
+
+    public var title: String {
+        switch self {
+        case .before: return "名称之前"
+        case .after: return "名称之后"
         }
     }
 }
 
 public struct BatchRenameRule: Sendable {
+    public var mode: BatchRenameMode
+    public var nameFormat: BatchRenameNameFormat
+    public var namePosition: BatchRenamePosition
+    public var customFormat: String
+    public var startNumber: Int
     public var findText: String
     public var replacementText: String
-    public var prefix: String
-    public var suffix: String
-    public var numberingEnabled: Bool
-    public var startNumber: Int
-    public var numberDigits: Int
-    public var preserveExtension: Bool
-    public var caseStyle: BatchRenameCaseStyle
-    public var caseSensitive: Bool
+    public var addedText: String
+    public var addPosition: BatchRenamePosition
 
     public init(
+        mode: BatchRenameMode = .format,
+        nameFormat: BatchRenameNameFormat = .nameAndIndex,
+        namePosition: BatchRenamePosition = .after,
+        customFormat: String = "",
+        startNumber: Int = 1,
         findText: String = "",
         replacementText: String = "",
-        prefix: String = "",
-        suffix: String = "",
-        numberingEnabled: Bool = false,
-        startNumber: Int = 1,
-        numberDigits: Int = 1,
-        preserveExtension: Bool = true,
-        caseStyle: BatchRenameCaseStyle = .unchanged,
-        caseSensitive: Bool = true
+        addedText: String = "",
+        addPosition: BatchRenamePosition = .before
     ) {
+        self.mode = mode
+        self.nameFormat = nameFormat
+        self.namePosition = namePosition
+        self.customFormat = customFormat
+        self.startNumber = startNumber
         self.findText = findText
         self.replacementText = replacementText
-        self.prefix = prefix
-        self.suffix = suffix
-        self.numberingEnabled = numberingEnabled
-        self.startNumber = startNumber
-        self.numberDigits = numberDigits
-        self.preserveExtension = preserveExtension
-        self.caseStyle = caseStyle
-        self.caseSensitive = caseSensitive
+        self.addedText = addedText
+        self.addPosition = addPosition
     }
 }
 
@@ -177,36 +198,45 @@ public enum BatchRenamePlanner {
         sequence: Int,
         rule: BatchRenameRule
     ) -> String {
+        // 扩展名始终保留，编号和添加文本都放在扩展名之前。
         let originalExtension = isDirectory ? "" : (name as NSString).pathExtension
-        let stem = rule.preserveExtension && !originalExtension.isEmpty
-            ? (name as NSString).deletingPathExtension
-            : name
+        let stem = originalExtension.isEmpty
+            ? name
+            : (name as NSString).deletingPathExtension
         var result = stem
-        if !rule.findText.isEmpty {
-            result = result.replacingOccurrences(
-                of: rule.findText,
-                with: rule.replacementText,
-                options: rule.caseSensitive ? [] : [.caseInsensitive]
-            )
+        switch rule.mode {
+        case .format:
+            let custom = rule.customFormat.trimmingCharacters(in: .whitespacesAndNewlines)
+            let indexText = String(max(sequence, 0))
+            switch rule.nameFormat {
+            case .nameAndIndex:
+                let base = custom.isEmpty ? stem : custom
+                result = rule.namePosition == .before
+                    ? "\(indexText) \(base)"
+                    : "\(base) \(indexText)"
+            case .name:
+                result = custom.isEmpty ? stem : custom
+            case .index:
+                result = indexText
+            }
+        case .replace:
+            if !rule.findText.isEmpty {
+                result = stem.replacingOccurrences(
+                    of: rule.findText,
+                    with: rule.replacementText,
+                    options: [.caseInsensitive]
+                )
+            }
+        case .add:
+            if !rule.addedText.isEmpty {
+                result = rule.addPosition == .before
+                    ? rule.addedText + stem
+                    : stem + rule.addedText
+            }
         }
-        result = rule.prefix + result + rule.suffix
-        if rule.numberingEnabled {
-            let width = max(rule.numberDigits, 1)
-            result += String(format: "%0\(width)d", max(sequence, 0))
+        if originalExtension.isEmpty {
+            return result
         }
-        switch rule.caseStyle {
-        case .unchanged:
-            break
-        case .lowercase:
-            result = result.lowercased()
-        case .uppercase:
-            result = result.uppercased()
-        case .capitalized:
-            result = result.capitalized
-        }
-        if rule.preserveExtension, !originalExtension.isEmpty {
-            return result + "." + originalExtension
-        }
-        return result
+        return result + "." + originalExtension
     }
 }

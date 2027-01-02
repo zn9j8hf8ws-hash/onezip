@@ -128,6 +128,13 @@ do {
     try expect(ArchivePathValidator.isSafe("资料/图片.png"), "普通路径被误判")
     try expect(!ArchivePathValidator.isSafe("../逃逸.txt"), "目录穿越路径未阻止")
     try expect(!ArchivePathValidator.isSafe("/tmp/absolute"), "绝对路径未阻止")
+    let absoluteParsed = ArchiveEntryParser.parse(
+        listing: "Path = /tmp/absolute.txt\nSize = 1\nFolder = -"
+    )
+    try expect(
+        absoluteParsed.count == 1 && !ArchivePathValidator.isSafe(absoluteParsed[0].path),
+        "绝对路径在解析时被静默改成相对路径"
+    )
     try expect(
         ArchivePathValidator.isSafe("report\u{202E}txt.exe"),
         "方向控制字符不应导致整包被拒绝"
@@ -923,19 +930,24 @@ open(sys.argv[1], "wb").write(bytes(data + cd) + struct.pack("<IHHHHIIH", 0x0605
     let caseCollisionPlan = BatchRenamePlanner.makePlan(
         entries: [entry("Foo.txt"), entry("bar.txt")],
         selectedPaths: ["bar.txt"],
-        rule: BatchRenameRule(findText: "bar", replacementText: "foo")
+        rule: BatchRenameRule(mode: .replace, findText: "bar", replacementText: "foo")
     )
     try expect(!caseCollisionPlan.isValid, "批量重命名未拦截与未选中项仅大小写不同的撞名")
     let selfCasePlan = BatchRenamePlanner.makePlan(
         entries: [entry("Foo.txt")],
         selectedPaths: ["Foo.txt"],
-        rule: BatchRenameRule(caseStyle: .lowercase)
+        rule: BatchRenameRule(mode: .replace, findText: "Foo", replacementText: "foo")
     )
     try expect(selfCasePlan.isValid && selfCasePlan.items.first?.newPath == "foo.txt", "单文件自身改大小写被误判撞名")
     let bigStartPlan = BatchRenamePlanner.makePlan(
         entries: [entry("a.txt"), entry("b.txt"), entry("c.txt")],
         selectedPaths: ["a.txt", "b.txt", "c.txt"],
-        rule: BatchRenameRule(prefix: "n", numberingEnabled: true, startNumber: Int.max - 1)
+        rule: BatchRenameRule(
+            mode: .format,
+            nameFormat: .nameAndIndex,
+            customFormat: "n",
+            startNumber: Int.max - 1
+        )
     )
     try expect(bigStartPlan.items.count == 3, "startNumber 极大值导致编号计算异常")
 
@@ -1103,6 +1115,26 @@ func runRound5RegressionChecks(engine: ArchiveEngine, root: URL) async throws {
     let driveBackslashBlocked = !ArchivePathValidator.isSafe("C:\\windows\\file")
     try expect(colonOK, "a:b.txt 被路径校验误拦")
     try expect(bareDriveBlocked && driveSlashBlocked && driveBackslashBlocked, "Windows 盘符路径未被拦截")
+
+    let absoluteZip = root.appendingPathComponent("absolute-leading-slash.zip")
+    try runPython("""
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1], "w") as z:
+    z.writestr("/tmp/absolute-probe.txt", "absolute")
+""", [absoluteZip.path])
+    var absoluteListRejected = false
+    do {
+        _ = try await engine.list(archiveURL: absoluteZip)
+    } catch {
+        absoluteListRejected = true
+    }
+    var absoluteStreamRejected = false
+    do {
+        _ = try await engine.listStreaming(archiveURL: absoluteZip, onBatch: { _ in })
+    } catch {
+        absoluteStreamRejected = true
+    }
+    try expect(absoluteListRejected && absoluteStreamRejected, "开头带 / 的绝对路径条目未被 list/listStreaming 拒绝")
 
     let colonZip = root.appendingPathComponent("colon-name.zip")
     try runPython("""

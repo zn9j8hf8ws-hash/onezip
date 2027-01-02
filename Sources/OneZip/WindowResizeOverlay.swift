@@ -2,17 +2,20 @@ import AppKit
 import SwiftUI
 
 struct WindowResizeOverlay: NSViewRepresentable {
+    var minimumWidth: CGFloat = OneZipWindowMetrics.minimumWidth
     var onResizeStateChanged: (Bool) -> Void = { _ in }
 
     func makeNSView(context: Context) -> NSView {
         let view = WindowResizeOverlayView()
+        view.minimumWidth = minimumWidth
         view.onResizeStateChanged = onResizeStateChanged
         return view
     }
 
     func updateNSView(_ view: NSView, context: Context) {
-        (view as? WindowResizeOverlayView)?.onResizeStateChanged =
-            onResizeStateChanged
+        guard let overlay = view as? WindowResizeOverlayView else { return }
+        overlay.minimumWidth = minimumWidth
+        overlay.onResizeStateChanged = onResizeStateChanged
     }
 }
 
@@ -35,6 +38,7 @@ private struct ResizeEdges: OptionSet {
 }
 
 private final class WindowResizeOverlayView: NSView {
+    var minimumWidth: CGFloat = OneZipWindowMetrics.minimumWidth
     var onResizeStateChanged: ((Bool) -> Void)?
     private let edgeThickness: CGFloat = 9
     private let cornerThickness: CGFloat = 22
@@ -47,6 +51,8 @@ private final class WindowResizeOverlayView: NSView {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
         true
     }
+
+    override var mouseDownCanMoveWindow: Bool { false }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
         edges(at: point).isEmpty ? nil : self
@@ -133,7 +139,10 @@ private final class WindowResizeOverlayView: NSView {
         let current = currentMouse
         let dx = current.x - initialMouse.x
         let dy = current.y - initialMouse.y
-        let minimumSize = NSSize(width: 560, height: 400)
+        let minimumSize = NSSize(
+            width: max(minimumWidth, OneZipWindowMetrics.minimumWidth),
+            height: OneZipWindowMetrics.minimumHeight
+        )
         var frame = initialFrame
 
         if activeEdges.contains(.left) {

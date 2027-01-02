@@ -34,7 +34,8 @@ public enum OneZipDiagnostics {
             let handle = try FileHandle(forWritingTo: url)
             try handle.seekToEnd()
             let formatter = ISO8601DateFormatter()
-            let line = "\(formatter.string(from: Date())) [\(category)] \(message)\n"
+            let pid = ProcessInfo.processInfo.processIdentifier
+            let line = "\(formatter.string(from: Date())) [\(category)] [pid \(pid)] \(message)\n"
             try handle.write(contentsOf: Data(line.utf8))
             try handle.close()
         } catch {

@@ -155,7 +155,8 @@ final class FinderMenuConfigStore: ObservableObject {
         }
         savedScenes = scenes
         isFinderMenuEnabled = UserDefaults.standard.object(forKey: enabledKey) as? Bool ?? true
-        writeSharedFile()
+        // 启动/读取设置时不要写访达扩展容器：那是其他 App 的数据目录，会在打开压缩包时触发系统权限弹窗。
+        // 只有用户真正保存访达菜单设置时才同步过去。
         isLoading = false
     }
 

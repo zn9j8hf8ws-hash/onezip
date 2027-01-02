@@ -8,6 +8,13 @@ import PDFKit
 import QuickLookThumbnailing
 import UniformTypeIdentifiers
 
+enum OneZipWindowMetrics {
+    static let minimumWidth: CGFloat = 700
+    static let minimumHeight: CGFloat = 580
+    static let inspectorAutoHideWidth: CGFloat = 720
+    static let inspectorAutoRestoreWidth: CGFloat = 740
+}
+
 enum BrowserViewMode: String, CaseIterable, Identifiable {
     case icons
     case list
@@ -272,6 +279,11 @@ private struct ThumbnailResult: @unchecked Sendable {
     let image: NSImage?
 }
 
+private struct ThumbnailProcessingResult: @unchecked Sendable {
+    let image: NSImage?
+    let wroteDiskCache: Bool
+}
+
 enum FlowActionKind {
     case openFile
     case openDirectory
@@ -303,8 +315,13 @@ private struct VisibleEntriesCacheKey: Equatable {
     let showsAuxiliaryFiles: Bool
 }
 
+private struct ListRowsCacheKey: Equatable {
+    let visible: VisibleEntriesCacheKey
+    let expandedFolders: Set<String>
+}
+
 /// 列表视图树形展开的一行。
-struct ArchiveListRow: Identifiable {
+struct ArchiveListRow: Identifiable, Equatable {
     let entry: ArchiveEntry
     let depth: Int
     let isExpanded: Bool
@@ -406,6 +423,7 @@ final class AppModel: ObservableObject {
                new.entries[old.entries.count - 1].id == old.entries.last?.id {
                 appendEntriesToIndex(Array(new.entries[old.entries.count...]))
                 visibleEntriesCache = nil
+                listRowsCache = nil
             } else {
                 rebuildArchiveIndex()
             }
@@ -446,8 +464,34 @@ final class AppModel: ObservableObject {
     @Published var expandedFolders: Set<String> = []
     @Published var isInspectorVisible: Bool {
         didSet {
+            guard !isApplyingAutomaticInspectorVisibility else { return }
+            inspectorPreferredVisible = isInspectorVisible
             UserDefaults.standard.set(isInspectorVisible, forKey: "showInspector")
         }
+    }
+
+    /// 用户真实偏好（不因窗口变窄自动收起而改写）。
+    private(set) var inspectorPreferredVisible = true
+    private var isApplyingAutomaticInspectorVisibility = false
+
+    /// 窗口变窄/变宽时只调整当前显示状态，不改写用户偏好。
+    func setInspectorAutoVisible(_ visible: Bool) {
+        guard isInspectorVisible != visible else { return }
+        isApplyingAutomaticInspectorVisibility = true
+        isInspectorVisible = visible
+        isApplyingAutomaticInspectorVisibility = false
+    }
+
+    /// 用户主动显示/隐藏详情；窄窗口点“显示详情”时先把窗口扩到可显示详情的宽度。
+    func requestInspectorVisibility(_ visible: Bool) {
+        if visible,
+           let window = hostWindow ?? NSApp.keyWindow,
+           window.frame.width < OneZipWindowMetrics.inspectorAutoRestoreWidth {
+            var frame = window.frame
+            frame.size.width = OneZipWindowMetrics.inspectorAutoRestoreWidth
+            window.setFrame(frame, display: true)
+        }
+        isInspectorVisible = visible
     }
     @Published var editHighlightPaths: Set<String> = []
     @Published var externalEditBadgePaths: Set<String> = []
@@ -509,8 +553,10 @@ final class AppModel: ObservableObject {
     private var entriesByParent: [String: [ArchiveEntry]] = [:]
     private var entriesByPath: [String: ArchiveEntry] = [:]
     private var visibleEntriesCache: (key: VisibleEntriesCacheKey, entries: [ArchiveEntry])?
+    private var listRowsCache: (key: ListRowsCacheKey, rows: [ArchiveListRow])?
     private var archiveClipboard: ArchiveClipboardState?
     private(set) var activeInternalDrag: ArchiveDragPayload?
+    private var pendingArrivalAnimationPaths: [String: Set<String>] = [:]
     private var activeDragStagingPaths: Set<String> = []
     private static var activeDragStagingPathsAll: Set<String> = []
     private var sendStagingCleanupTimer: Timer?
@@ -519,6 +565,7 @@ final class AppModel: ObservableObject {
     private let sendStagingLimit: Int64 = 2 * 1024 * 1024 * 1024
     private var suppressDirectoryPersistence = false
     private var directoryPersistenceTask: Task<Void, Never>?
+    private var inlineAnchorProviders: [UUID: @MainActor (InlineEditKind) -> InlineEditAnchor?] = [:]
 
     let engine = ArchiveEngine.shared
     private var progressTaskIDs: [UUID] = []
@@ -573,7 +620,9 @@ final class AppModel: ObservableObject {
 
     init() {
         viewMode = .icons
-        isInspectorVisible = UserDefaults.standard.object(forKey: "showInspector") as? Bool ?? true
+        let storedInspectorVisible = UserDefaults.standard.object(forKey: "showInspector") as? Bool ?? true
+        inspectorPreferredVisible = storedInspectorVisible
+        isInspectorVisible = storedInspectorVisible
         let configuredSort = UserDefaults.standard.string(forKey: "archiveSortField")
         sortField = ArchiveSortField(rawValue: configuredSort ?? "") ?? .name
         sortAscending = UserDefaults.standard.object(forKey: "archiveSortAscending") as? Bool ?? true
@@ -1032,26 +1081,47 @@ final class AppModel: ObservableObject {
 
     /// 列表视图的行：展开的文件夹会把自己的子项目（递归）插在后面。
     var listRows: [ArchiveListRow] {
-        let top = visibleEntries
-        guard !searchActive else {
-            return top.map { ArchiveListRow(entry: $0, depth: 0, isExpanded: false) }
+        guard let archive else { return [] }
+        let showsAuxiliary = showsAuxiliaryFiles
+        let key = ListRowsCacheKey(
+            visible: VisibleEntriesCacheKey(
+                archivePath: archive.url.path,
+                currentPath: currentPath,
+                searchText: searchText,
+                sortField: sortField,
+                sortAscending: sortAscending,
+                entryCount: archive.entries.count,
+                showsAuxiliaryFiles: showsAuxiliary
+            ),
+            expandedFolders: expandedFolders
+        )
+        if let listRowsCache, listRowsCache.key == key {
+            return listRowsCache.rows
         }
-        var rows: [ArchiveListRow] = []
-        func append(_ entries: [ArchiveEntry], depth: Int) {
-            for entry in entries {
-                let expanded = entry.isDirectory && expandedFolders.contains(entry.path)
-                rows.append(
-                    ArchiveListRow(entry: entry, depth: depth, isExpanded: expanded)
-                )
-                if expanded, let children = entriesByParent[entry.path], !children.isEmpty {
-                    let filtered = showsAuxiliaryFiles
-                        ? children
-                        : children.filter { !ArchiveAuxiliaryItemFilter.isAuxiliary($0) }
-                    append(sortedEntries(filtered), depth: depth + 1)
+        let top = visibleEntries
+        let rows: [ArchiveListRow]
+        if searchActive {
+            rows = top.map { ArchiveListRow(entry: $0, depth: 0, isExpanded: false) }
+        } else {
+            var built: [ArchiveListRow] = []
+            func append(_ entries: [ArchiveEntry], depth: Int) {
+                for entry in entries {
+                    let expanded = entry.isDirectory && expandedFolders.contains(entry.path)
+                    built.append(
+                        ArchiveListRow(entry: entry, depth: depth, isExpanded: expanded)
+                    )
+                    if expanded, let children = entriesByParent[entry.path], !children.isEmpty {
+                        let filtered = showsAuxiliary
+                            ? children
+                            : children.filter { !ArchiveAuxiliaryItemFilter.isAuxiliary($0) }
+                        append(sortedEntries(filtered), depth: depth + 1)
+                    }
                 }
             }
+            append(top, depth: 0)
+            rows = built
         }
-        append(top, depth: 0)
+        listRowsCache = (key, rows)
         return rows
     }
 
@@ -2848,6 +2918,32 @@ final class AppModel: ObservableObject {
         OneZipDiagnostics.log("drag", "cancelled")
     }
 
+    private func arrivalAnimationKey(archivePath: String, directoryPath: String) -> String {
+        archivePath + "\u{0}" + directoryPath
+    }
+
+    private func queueArrivalAnimation(
+        archivePath: String,
+        destinationPath: String,
+        paths: [String]
+    ) {
+        guard !paths.isEmpty else { return }
+        pendingArrivalAnimationPaths[
+            arrivalAnimationKey(archivePath: archivePath, directoryPath: destinationPath),
+            default: []
+        ].formUnion(paths)
+        objectWillChange.send()
+    }
+
+    func takePendingArrivalAnimationPaths(
+        archivePath: String,
+        directoryPath: String
+    ) -> Set<String> {
+        pendingArrivalAnimationPaths.removeValue(
+            forKey: arrivalAnimationKey(archivePath: archivePath, directoryPath: directoryPath)
+        ) ?? []
+    }
+
     func beginInternalDrag(
         archive: ArchiveContents,
         paths: [String]
@@ -3028,21 +3124,28 @@ final class AppModel: ObservableObject {
             return cached
         }
         let diskURL = thumbnailDiskURL(for: key)
-        if let image = NSImage(contentsOf: diskURL) {
-            touchCacheFile(diskURL)
-            thumbnailMemoryCache.setObject(
-                image,
-                forKey: key as NSString,
-                cost: Int(image.size.width * image.size.height * 4)
-            )
-            return image
-        }
         if let task = thumbnailTasks[key] {
             return await task.value.image
         }
 
         let task = Task<ThumbnailResult, Never> { @MainActor [weak self] in
             guard let self else { return ThumbnailResult(image: nil) }
+            // 缓存图从磁盘读取/解码放到后台，避免滚动时卡住主线程。
+            let cached = await Task.detached(priority: .userInitiated) { () -> ThumbnailResult in
+                guard let image = NSImage(contentsOf: diskURL) else {
+                    return ThumbnailResult(image: nil)
+                }
+                return ThumbnailResult(image: image)
+            }.value
+            if let image = cached.image {
+                self.touchCacheFile(diskURL)
+                self.thumbnailMemoryCache.setObject(
+                    image,
+                    forKey: key as NSString,
+                    cost: Int(image.size.width * image.size.height * 4)
+                )
+                return ThumbnailResult(image: image)
+            }
             return ThumbnailResult(
                 image: await self.loadImageThumbnail(
                     entry: entry,
@@ -3599,13 +3702,41 @@ final class AppModel: ObservableObject {
     func createFolder(in targetPath: String? = nil) {
         guard let archive, canEditCurrentArchive, !isBusy else { return }
         let destinationPath = targetPath ?? currentPath
-        guard let input = TextInputPrompt.request(
-            title: "新建文件夹",
-            message: "文件夹将创建在当前目录中。",
-            initialValue: "新建文件夹"
-        ) else {
-            return
+        let anchor = inlineAnchor(for: .newFolder)
+        InlineRenameController.shared.begin(
+            initialText: "新建文件夹",
+            anchor: anchor,
+            skipUnchanged: false,
+            validate: { [weak self] name in
+                self?.inlineNewFolderError(name: name, in: destinationPath)
+            },
+            onCommit: { [weak self] name in
+                self?.createFolder(named: name, in: destinationPath)
+            }
+        )
+    }
+
+    private func inlineNewFolderError(name: String, in destinationPath: String) -> String? {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "名称不能为空" }
+        guard isValidEntryName(trimmed) else { return "名称不能包含 /、\\ 或控制字符" }
+        let path = destinationPath.isEmpty ? trimmed : destinationPath + "/" + trimmed
+        guard ArchivePathValidator.isSafe(path) else { return "名称包含不安全的路径" }
+        if let archive {
+            let key = ArchivePathValidator.collisionKey(path)
+            if archive.entries.contains(where: {
+                let candidate = ArchivePathValidator.collisionKey($0.path)
+                return candidate == key || candidate.hasPrefix(key + "/")
+            }) {
+                return "当前目录中已有同名项目"
+            }
         }
+        return nil
+    }
+
+    func createFolder(named input: String, in targetPath: String? = nil) {
+        guard let archive, canEditCurrentArchive, !isBusy else { return }
+        let destinationPath = targetPath ?? currentPath
         let name = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard isValidEntryName(name) else {
             alert = AppAlert(
@@ -3619,7 +3750,11 @@ final class AppModel: ObservableObject {
             _ = addDraftFolder(path: path)
             return
         }
-        if archive.entries.contains(where: { $0.path == path }) {
+        let key = ArchivePathValidator.collisionKey(path)
+        if archive.entries.contains(where: {
+            let candidate = ArchivePathValidator.collisionKey($0.path)
+            return candidate == key || candidate.hasPrefix(key + "/")
+        }) {
             alert = AppAlert(
                 title: "文件夹已存在",
                 message: "当前目录中已经有“\(name)”。"
@@ -3866,11 +4001,57 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func beginInlineRename(_ entry: ArchiveEntry, at screenPoint: NSPoint) {
-        guard canEditCurrentArchive, !isBusy else { return }
-        InlineRenameController.shared.begin(entry: entry, at: screenPoint) { [weak self] newName in
-            self?.renameEntry(entry, to: newName)
+    func registerInlineAnchorProvider(
+        _ token: UUID,
+        _ provider: @escaping @MainActor (InlineEditKind) -> InlineEditAnchor?
+    ) {
+        inlineAnchorProviders[token] = provider
+    }
+
+    private func inlineAnchor(for kind: InlineEditKind) -> InlineEditAnchor {
+        for provider in inlineAnchorProviders.values {
+            if let anchor = provider(kind) {
+                return anchor
+            }
         }
+        let window = NSApp.keyWindow ?? NSApp.mainWindow
+        let content = window?.contentView ?? NSView()
+        let local = NSRect(
+            x: content.bounds.minX + 44,
+            y: content.isFlipped ? content.bounds.minY + 48 : content.bounds.maxY - 26,
+            width: 180,
+            height: 22
+        )
+        return InlineEditAnchor(
+            hostView: content,
+            fieldRect: local,
+            iconRect: nil,
+            alignment: .left,
+            fontSize: 13,
+            textColor: .labelColor,
+            prepare: nil
+        )
+    }
+
+    private func inlineRenameError(for entry: ArchiveEntry, newName: String) -> String? {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "名称不能为空" }
+        guard isValidEntryName(trimmed) else { return "名称不能包含 /、\\ 或控制字符" }
+        let newPath = entry.parentPath.isEmpty ? trimmed : entry.parentPath + "/" + trimmed
+        guard ArchivePathValidator.isSafe(newPath) else { return "名称包含不安全的路径" }
+        if let archive {
+            let key = ArchivePathValidator.collisionKey(newPath)
+            if archive.entries.contains(where: { other in
+                guard other.path != entry.path, !other.path.hasPrefix(entry.path + "/") else {
+                    return false
+                }
+                let candidate = ArchivePathValidator.collisionKey(other.path)
+                return candidate == key || candidate.hasPrefix(key + "/")
+            }) {
+                return "当前目录中已有同名项目"
+            }
+        }
+        return nil
     }
 
     func renameSelectedEntry() {
@@ -3879,14 +4060,18 @@ final class AppModel: ObservableObject {
               let entry = selectedEntries.first else {
             return
         }
-        guard let newName = TextInputPrompt.request(
-            title: "重命名压缩包项目",
-            message: "请输入新的名称。",
-            initialValue: entry.name
-        ) else {
-            return
-        }
-        renameEntry(entry, to: newName)
+        let anchor = inlineAnchor(for: .rename)
+        InlineRenameController.shared.begin(
+            initialText: entry.name,
+            anchor: anchor,
+            skipUnchanged: true,
+            validate: { [weak self] name in
+                self?.inlineRenameError(for: entry, newName: name)
+            },
+            onCommit: { [weak self] name in
+                self?.renameEntry(entry, to: name)
+            }
+        )
     }
 
     func renameEntry(_ entry: ArchiveEntry, to newName: String) {
@@ -4139,63 +4324,70 @@ final class AppModel: ObservableObject {
         packagingDraft = nil
         let resolvedDestination = OutputPathResolver.uniqueArchiveURL(preferredURL: destination)
         packagingDestinationHint = resolvedDestination
-        let snapshots = PackagingSourceScanner.snapshots(sources)
         let moveToTrash = sourceHandling == .trash
-        let request = PackagingRequest(
-            sources: sources,
-            destinationURL: resolvedDestination,
-            format: settings.format,
-            password: settings.format.supportsEncryption && !(password ?? "").isEmpty ? password : nil,
-            compressionLevel: settings.format == .tar ? .store : settings.compressionLevel,
-            splitVolumeSize: settings.format.supportsSplitVolumes ? splitVolumeSize : nil,
-            filterAuxiliaryFiles: settings.filterAuxiliaryFiles,
-            windowsFriendlyNames: settings.windowsFriendlyNames || settings.filenameCheck == .fix,
-            excludePatterns: excludePatterns,
-            windowsNameActions: windowsNameActions,
-            archiveComment: settings.format == .zip && !comment.isEmpty ? comment : nil,
-            skipLowYieldCompression: true,
-            reduceHighLevelMemory: true,
-            sourceSnapshots: snapshots
-        )
-        runOperation(title: "正在创建压缩包") { [engine] progress in
-            try await engine.create(request, progress: progress)
-        } completion: { [weak self] destination in
-            self?.operation = OperationState()
-            let visibleDestination = FileManager.default.fileExists(atPath: destination.path)
-                ? destination
-                : URL(fileURLWithPath: destination.path + ".001")
-            if let createdPassword = request.password {
-                self?.rememberPassword(createdPassword, for: visibleDestination)
-            }
-            OneZipNotifier.shared.operationCompleted(
-                title: "创建完成",
-                message: visibleDestination.lastPathComponent
+        // 源目录扫描放到后台，遇到大目录或网络盘时不冻结界面。
+        operation = OperationState(title: "正在准备压缩", isRunning: true)
+        Task { @MainActor [weak self] in
+            let snapshots = await Task.detached(priority: .userInitiated) {
+                PackagingSourceScanner.snapshots(sources)
+            }.value
+            guard let self else { return }
+            let request = PackagingRequest(
+                sources: sources,
+                destinationURL: resolvedDestination,
+                format: settings.format,
+                password: settings.format.supportsEncryption && !(password ?? "").isEmpty ? password : nil,
+                compressionLevel: settings.format == .tar ? .store : settings.compressionLevel,
+                splitVolumeSize: settings.format.supportsSplitVolumes ? splitVolumeSize : nil,
+                filterAuxiliaryFiles: settings.filterAuxiliaryFiles,
+                windowsFriendlyNames: settings.windowsFriendlyNames || settings.filenameCheck == .fix,
+                excludePatterns: excludePatterns,
+                windowsNameActions: windowsNameActions,
+                archiveComment: settings.format == .zip && !comment.isEmpty ? comment : nil,
+                skipLowYieldCompression: true,
+                reduceHighLevelMemory: true,
+                sourceSnapshots: snapshots
             )
-            NSWorkspace.shared.activateFileViewerSelecting([visibleDestination])
-            var details = visibleDestination.deletingLastPathComponent().path
-            if let self {
-                let report = self.processSourcesAfterPackaging(
-                    snapshots: snapshots,
-                    moveToTrash: moveToTrash,
-                    destination: visibleDestination
-                )
-                if !report.isEmpty {
-                    details += "\n" + report
+            self.runOperation(title: "正在创建压缩包") { [engine = self.engine] progress in
+                try await engine.create(request, progress: progress)
+            } completion: { [weak self] destination in
+                self?.operation = OperationState()
+                let visibleDestination = FileManager.default.fileExists(atPath: destination.path)
+                    ? destination
+                    : URL(fileURLWithPath: destination.path + ".001")
+                if let createdPassword = request.password {
+                    self?.rememberPassword(createdPassword, for: visibleDestination)
                 }
-            }
-            self?.alert = AppAlert(
-                title: "压缩包已创建",
-                message: visibleDestination.lastPathComponent,
-                details: details
-            )
-            if wasDraftArchive {
-                self?.cleanupDraftStaging()
-                self?.draftEntrySources = [:]
-                self?.isDraftArchive = false
-                self?.draftSources = []
-                self?.pendingCreatePaths = []
-                Task { @MainActor in
-                    await self?.openArchive(visibleDestination)
+                OneZipNotifier.shared.operationCompleted(
+                    title: "创建完成",
+                    message: visibleDestination.lastPathComponent
+                )
+                NSWorkspace.shared.activateFileViewerSelecting([visibleDestination])
+                var details = visibleDestination.deletingLastPathComponent().path
+                if let self {
+                    let report = self.processSourcesAfterPackaging(
+                        snapshots: snapshots,
+                        moveToTrash: moveToTrash,
+                        destination: visibleDestination
+                    )
+                    if !report.isEmpty {
+                        details += "\n" + report
+                    }
+                }
+                self?.alert = AppAlert(
+                    title: "压缩包已创建",
+                    message: visibleDestination.lastPathComponent,
+                    details: details
+                )
+                if wasDraftArchive {
+                    self?.cleanupDraftStaging()
+                    self?.draftEntrySources = [:]
+                    self?.isDraftArchive = false
+                    self?.draftSources = []
+                    self?.pendingCreatePaths = []
+                    Task { @MainActor in
+                        await self?.openArchive(visibleDestination)
+                    }
                 }
             }
         }
@@ -4511,7 +4703,9 @@ final class AppModel: ObservableObject {
         onItemProgress: (@Sendable (Double, String?) -> Void)? = nil
     ) async throws -> PerItemResult {
         if Task.isCancelled { throw CancellationError() }
-        let snapshot = PackagingSourceScanner.snapshot(source)
+        let snapshot = await Task.detached(priority: .userInitiated) {
+            PackagingSourceScanner.snapshot(source)
+        }.value
         let stem = PackagingSheet.renderBaseName(
             sources: [source],
             settings: job.settings,
@@ -4929,10 +5123,6 @@ final class AppModel: ObservableObject {
                 return !($0.parentPath == destinationPath && destination == $0.path)
             }
             if accepted.isEmpty {
-                alert = AppAlert(
-                    title: "无需移动",
-                    message: "所选项目已经在当前文件夹中。"
-                )
                 return
             }
         }
@@ -4976,6 +5166,8 @@ final class AppModel: ObservableObject {
         let addedPaths = zip(accepted, names).map { entry, name in
             destinationPath.isEmpty ? name : destinationPath + "/" + name
         }
+        let arrivalArchivePath = archive.url.standardizedFileURL.path
+        let shouldAnimateArrival = move && destinationPath != currentPath
         searchText = ""
         let selectionAfterTransfer: [String]
         if selectTransferredEntries {
@@ -4997,6 +5189,13 @@ final class AppModel: ObservableObject {
             selection = Set(selectionAfterTransfer)
             if move {
                 archiveClipboard = nil
+                if shouldAnimateArrival {
+                    queueArrivalAnimation(
+                        archivePath: arrivalArchivePath,
+                        destinationPath: destinationPath,
+                        paths: addedPaths
+                    )
+                }
             }
             onSuccess?()
             return
@@ -5008,6 +5207,13 @@ final class AppModel: ObservableObject {
             onSuccess: { [weak self] in
                 if move {
                     self?.archiveClipboard = nil
+                    if shouldAnimateArrival {
+                        self?.queueArrivalAnimation(
+                            archivePath: arrivalArchivePath,
+                            destinationPath: destinationPath,
+                            paths: addedPaths
+                        )
+                    }
                 }
                 onSuccess?()
             }
@@ -5130,6 +5336,9 @@ final class AppModel: ObservableObject {
                 self?.removeQuarantineRecursively(at: resultURL)
             }
             var messages: [String] = []
+            if archive.isRecovered {
+                messages.append("原压缩包目录信息已受损，本次为只读恢复解压，可能缺少部分文件，请核对解压结果。")
+            }
             if !unsafeLinkPaths.isEmpty {
                 messages.append("已跳过 \(unsafeLinkPaths.count) 个外部符号链接。")
             }
@@ -5307,6 +5516,8 @@ final class AppModel: ObservableObject {
 
     private func handlePostExtractionArchive(_ archiveURL: URL, succeeded: Bool) {
         guard succeeded else { return }
+        // 恢复视图的解压可能不完整，不引导把原压缩包移入废纸篓。
+        if archive?.isRecovered == true { return }
         let action = ExtractionPreferences.postExtractAction
         switch action {
         case .keep:
@@ -5475,8 +5686,16 @@ final class AppModel: ObservableObject {
                 try? fileManager.removeItem(at: backupURL)
             }
         } catch {
-            if movedOriginal, !fileManager.fileExists(atPath: originalURL.path) {
-                try? fileManager.moveItem(at: backupURL, to: originalURL)
+            // 只要发布没有明确成功，就清理目标路径上可能残留的半成品，再恢复旧文件。
+            if fileManager.fileExists(atPath: originalURL.path) {
+                try? fileManager.removeItem(at: originalURL)
+            }
+            if movedOriginal {
+                do {
+                    try fileManager.moveItem(at: backupURL, to: originalURL)
+                } catch {
+                    try? fileManager.copyItem(at: backupURL, to: originalURL)
+                }
             }
             throw error
         }
@@ -5755,6 +5974,15 @@ final class AppModel: ObservableObject {
     }
 
     /// 统计目录下的普通文件数量（不含目录本身），用于解压后核对是否少了同名条目。
+    nonisolated private static func copyFileInBackground(
+        from source: URL,
+        to destination: URL
+    ) async throws {
+        try await Task.detached(priority: .userInitiated) {
+            try FileManager.default.copyItem(at: source, to: destination)
+        }.value
+    }
+
     nonisolated static func countRegularFiles(at root: URL) -> Int {
         let fm = FileManager.default
         guard let enumerator = fm.enumerator(
@@ -5962,11 +6190,19 @@ final class AppModel: ObservableObject {
             guard let self else { return }
             report(0, "准备")
             do {
-                try self.fileManager.copyItem(at: originalURL, to: currentSnapshot)
-                try self.fileManager.copyItem(at: snapshot, to: working)
+                try await Self.copyFileInBackground(from: originalURL, to: currentSnapshot)
+                try await Self.copyFileInBackground(from: snapshot, to: working)
+                let stagedContents = try await self.engine.list(archiveURL: working, password: password)
+                let stagedComment = ArchiveCommentReader.read(from: working)
                 try self.replaceFileSafely(at: originalURL, with: working)
-                let updatedContents = try await self.engine.list(archiveURL: originalURL, password: password)
-                let updated = updatedContents.withComment(ArchiveCommentReader.read(from: originalURL))
+                let updated = ArchiveContents(
+                    url: originalURL,
+                    entries: stagedContents.entries,
+                    formatName: stagedContents.formatName,
+                    legacyEncoding: stagedContents.legacyEncoding,
+                    comment: stagedComment,
+                    isRecovered: stagedContents.isRecovered
+                )
                 self.archive = updated
                 self.hoverPreviewCache = [:]
                 self.previewFileCache = [:]
@@ -6030,8 +6266,15 @@ final class AppModel: ObservableObject {
                 report(0, "准备云端文件")
                 try await self.ensureCloudFileAvailable(originalURL)
                 report(0, "准备")
-                try self.fileManager.copyItem(at: originalURL, to: temporaryURL)
-                try? self.fileManager.copyItem(at: originalURL, to: snapshotURL)
+                try await Self.copyFileInBackground(from: originalURL, to: temporaryURL)
+                do {
+                    try await Self.copyFileInBackground(from: originalURL, to: snapshotURL)
+                } catch {
+                    try? self.fileManager.removeItem(at: temporaryURL)
+                    throw ArchiveError.failed(
+                        LF("无法创建撤销快照，已取消编辑，原压缩包未改动：%@", error.localizedDescription)
+                    )
+                }
 
                 var password = original.isEncrypted
                     && self.sessionPasswordArchivePath == originalURL.standardizedFileURL.path
@@ -6040,6 +6283,7 @@ final class AppModel: ObservableObject {
                 var triedSavedPassword = false
                 var lastError: Error = ArchiveError.cancelled
                 for attempt in 0..<3 {
+                    var editApplied = false
                     do {
                         report(nil, "启动引擎")
                         // 保存前校验：源压缩包在编辑期间被其他程序修改时先询问
@@ -6057,16 +6301,24 @@ final class AppModel: ObservableObject {
                             }
                         }
                         try await edit(temporaryURL, password)
-                        report(nil, "发布")
-                        try self.replaceFileSafely(at: originalURL, with: temporaryURL)
-                        report(nil, "核对目录")
-                        let updatedContents = try await self.engine.list(
-                            archiveURL: originalURL,
+                        editApplied = true
+                        report(nil, "核对新压缩包")
+                        // 先验证临时产物，再覆盖原压缩包；验证失败时原包不会被改动。
+                        let stagedContents = try await self.engine.list(
+                            archiveURL: temporaryURL,
                             password: password
                         )
+                        let stagedComment = ArchiveCommentReader.read(from: temporaryURL)
+                        report(nil, "发布")
+                        try self.replaceFileSafely(at: originalURL, with: temporaryURL)
                         report(nil, "清理")
-                        let updated = updatedContents.withComment(
-                            ArchiveCommentReader.read(from: originalURL)
+                        let updated = ArchiveContents(
+                            url: originalURL,
+                            entries: stagedContents.entries,
+                            formatName: stagedContents.formatName,
+                            legacyEncoding: stagedContents.legacyEncoding,
+                            comment: stagedComment,
+                            isRecovered: stagedContents.isRecovered
                         )
                         self.archive = updated
                         self.hoverPreviewCache = [:]
@@ -6097,7 +6349,8 @@ final class AppModel: ObservableObject {
                     } catch let error as ArchiveError {
                         lastError = error
                         if (error == .passwordRequired || error == .wrongPassword),
-                           attempt < 2 {
+                           attempt < 2,
+                           !editApplied {
                             if !triedSavedPassword {
                                 triedSavedPassword = true
                                 password = await self.savedPassword(for: originalURL)
@@ -6911,6 +7164,7 @@ final class AppModel: ObservableObject {
         entriesByParent = Dictionary(grouping: entries, by: \.parentPath)
         entriesByPath = Dictionary(entries.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         visibleEntriesCache = nil
+        listRowsCache = nil
     }
 
     /// 流式索引增量更新：只并入新条目，不重新分组已有几万条数据。
@@ -6963,29 +7217,41 @@ final class AppModel: ObservableObject {
                 entry: entry,
                 archive: archive,
                 allowPasswordPrompt: false
-            ), let sourceImage = NSImage(contentsOf: sourceURL) else {
+            ) else {
                 result = nil
                 await thumbnailLimiter.release()
                 return nil
             }
-            let thumbnail = resizedImage(sourceImage, maxDimension: 256)
-            if let data = pngData(for: thumbnail) {
-                try? fileManager.createDirectory(
-                    at: thumbnailDiskURL(for: key).deletingLastPathComponent(),
-                    withIntermediateDirectories: true
-                )
-                try? data.write(to: thumbnailDiskURL(for: key), options: .atomic)
+            let diskURL = thumbnailDiskURL(for: key)
+            let processed = await Task.detached(priority: .userInitiated) { () -> ThumbnailProcessingResult in
+                guard let sourceImage = NSImage(contentsOf: sourceURL) else {
+                    return ThumbnailProcessingResult(image: nil, wroteDiskCache: false)
+                }
+                let thumbnail = Self.resizedImage(sourceImage, maxDimension: 256)
+                var wrote = false
+                if let data = Self.pngData(for: thumbnail) {
+                    try? FileManager.default.createDirectory(
+                        at: diskURL.deletingLastPathComponent(),
+                        withIntermediateDirectories: true
+                    )
+                    wrote = (try? data.write(to: diskURL, options: .atomic)) != nil
+                }
+                return ThumbnailProcessingResult(image: thumbnail, wroteDiskCache: wrote)
+            }.value
+            if processed.wroteDiskCache {
                 cacheWriteCount += 1
                 if cacheWriteCount.isMultiple(of: 25) {
                     trimCaches()
                 }
             }
-            thumbnailMemoryCache.setObject(
-                thumbnail,
-                forKey: key as NSString,
-                cost: Int(thumbnail.size.width * thumbnail.size.height * 4)
-            )
-            result = thumbnail
+            if let thumbnail = processed.image {
+                thumbnailMemoryCache.setObject(
+                    thumbnail,
+                    forKey: key as NSString,
+                    cost: Int(thumbnail.size.width * thumbnail.size.height * 4)
+                )
+            }
+            result = processed.image
         } catch {
             result = nil
         }
@@ -7011,7 +7277,7 @@ final class AppModel: ObservableObject {
             .appendingPathComponent(key + ".png")
     }
 
-    private func resizedImage(_ image: NSImage, maxDimension: CGFloat) -> NSImage {
+    nonisolated private static func resizedImage(_ image: NSImage, maxDimension: CGFloat) -> NSImage {
         // 使用原始像素代表性尺寸，避免多表示（2x/矢量）导致比例计算偏差
         let baseSize: NSSize
         if let rep = image.representations.max(by: { $0.pixelsWide * $0.pixelsHigh < $1.pixelsWide * $1.pixelsHigh }), rep.pixelsWide > 0, rep.pixelsHigh > 0 {
@@ -7060,7 +7326,7 @@ final class AppModel: ObservableObject {
         return result
     }
 
-    private func pngData(for image: NSImage) -> Data? {
+    nonisolated private static func pngData(for image: NSImage) -> Data? {
         guard let tiff = image.tiffRepresentation,
               let representation = NSBitmapImageRep(data: tiff) else {
             return nil
@@ -7192,10 +7458,13 @@ final class AppModel: ObservableObject {
     }
 
     private func touchCacheFile(_ url: URL) {
-        try? fileManager.setAttributes(
-            [.modificationDate: Date()],
-            ofItemAtPath: url.path
-        )
+        let path = url.path
+        Task.detached(priority: .utility) {
+            try? FileManager.default.setAttributes(
+                [.modificationDate: Date()],
+                ofItemAtPath: path
+            )
+        }
     }
 
     private func trimCaches() {

@@ -31,7 +31,7 @@ public enum ArchivePathValidator {
     }
 
     /// 与 macOS 默认 APFS（大小写不敏感、变音符敏感、规范等价不敏感）一致的文件名折叠键。
-    static func collisionKey(_ path: String) -> String {
+    public static func collisionKey(_ path: String) -> String {
         path
             .folding(options: [.caseInsensitive], locale: nil)
             .precomposedStringWithCanonicalMapping

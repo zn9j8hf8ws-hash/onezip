@@ -18,6 +18,7 @@ struct MainWindowView: View {
     @State private var inspectorMounted = false
     @State private var showInspectorCapsule = false
     @State private var isHoveringCapsule = false
+    @State private var pendingAutoRestoreInspector = false
     @State private var capsuleRevealTask: Task<Void, Never>?
     @State private var collapseFinishTask: Task<Void, Never>?
     @AppStorage("appearanceMode") private var appearanceMode = AppAppearance.system.rawValue
@@ -57,7 +58,7 @@ struct MainWindowView: View {
             WindowActions.setPinned(pinned)
         }
         .overlay {
-            WindowResizeOverlay { resizing in
+            WindowResizeOverlay(minimumWidth: OneZipWindowMetrics.minimumWidth) { resizing in
                 isWindowResizing = resizing
             }
             .ignoresSafeArea()
@@ -175,13 +176,20 @@ struct MainWindowView: View {
         }
         .background(OneZipTheme.windowBackground)
         .onAppear {
+            applyInspectorWidthRule(availableWidth)
             syncInspectorState(maxWidth: maxInspectorWidth)
+        }
+        .onChange(of: availableWidth) { _, newWidth in
+            applyInspectorWidthRule(newWidth)
         }
         .onChange(of: model.isInspectorVisible) { _, visible in
             guard !isDraggingDivider else { return }
             if visible {
-                expandInspector(maxWidth: maxInspectorWidth)
+                let preserveStoredWidth = pendingAutoRestoreInspector
+                pendingAutoRestoreInspector = false
+                expandInspector(maxWidth: maxInspectorWidth, preserveStoredWidth: preserveStoredWidth)
             } else {
+                pendingAutoRestoreInspector = false
                 collapseInspector()
             }
         }
@@ -218,7 +226,7 @@ struct MainWindowView: View {
             ? InspectorMetrics.capsuleHoverWidth
             : InspectorMetrics.capsuleSize.width
         return Button {
-            model.isInspectorVisible = true
+            model.requestInspectorVisibility(true)
         } label: {
             Image(systemName: "chevron.left")
                 .font(.system(size: 11, weight: .semibold))
@@ -495,13 +503,35 @@ struct MainWindowView: View {
         }
     }
 
-    private func expandInspector(maxWidth: CGFloat) {
+    /// 窗口宽度 ≤720 自动收起详情，≥740 时按用户原偏好自动恢复（不改写偏好与用户保存的宽度）。
+    private func applyInspectorWidthRule(_ width: CGFloat) {
+        if width <= OneZipWindowMetrics.inspectorAutoHideWidth {
+            if model.isInspectorVisible {
+                model.setInspectorAutoVisible(false)
+            }
+        } else if width >= OneZipWindowMetrics.inspectorAutoRestoreWidth,
+                  !model.isInspectorVisible,
+                  model.inspectorPreferredVisible {
+            pendingAutoRestoreInspector = true
+            model.setInspectorAutoVisible(true)
+        }
+    }
+
+    private func expandInspector(maxWidth: CGFloat, preserveStoredWidth: Bool = false) {
         cancelInspectorTasks()
         isHoveringDivider = false
         setDividerWindowMovable(true)
         NSCursor.arrow.set()
-        let target = min(InspectorMetrics.defaultWidth, maxWidth)
-        storedInspectorWidth = Double(target)
+        let target: CGFloat
+        if preserveStoredWidth {
+            target = min(
+                max(CGFloat(storedInspectorWidth), InspectorMetrics.minWidth),
+                maxWidth
+            )
+        } else {
+            target = min(InspectorMetrics.defaultWidth, maxWidth)
+            storedInspectorWidth = Double(target)
+        }
         var transaction = Transaction()
         transaction.disablesAnimations = true
         withTransaction(transaction) {
@@ -797,7 +827,13 @@ private struct WindowChromeConfigurator: NSViewRepresentable {
             window.isMovableByWindowBackground = allowsBackgroundDrag
         }
         window.collectionBehavior.insert(.fullScreenPrimary)
-        window.contentMinSize = NSSize(width: 920, height: 600)
+        let minWidth = OneZipWindowMetrics.minimumWidth
+        let minHeight = OneZipWindowMetrics.minimumHeight
+        window.contentMinSize = NSSize(width: minWidth, height: minHeight)
+        window.minSize = NSSize(
+            width: minWidth,
+            height: max(window.minSize.height, minHeight)
+        )
         window.preservesContentDuringLiveResize = true
         window.tabbingMode = .disallowed
         window.isRestorable = false

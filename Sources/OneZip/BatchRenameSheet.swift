@@ -1,31 +1,30 @@
 import OneZipCore
 import SwiftUI
 
+/// 访达式紧凑批量重命名面板：只保留“格式 / 替换文本 / 添加文本”三种常用模式。
 struct BatchRenameSheet: View {
     @ObservedObject var model: AppModel
+    @State private var mode: BatchRenameMode = .format
+    @State private var nameFormat: BatchRenameNameFormat = .nameAndIndex
+    @State private var namePosition: BatchRenamePosition = .after
+    @State private var customFormat = ""
+    @State private var startNumber = 1
     @State private var findText = ""
     @State private var replacementText = ""
-    @State private var prefix = ""
-    @State private var suffix = ""
-    @State private var numberingEnabled = false
-    @State private var startNumber = 1
-    @State private var numberDigits = 2
-    @State private var preserveExtension = true
-    @State private var caseStyle = BatchRenameCaseStyle.unchanged
-    @State private var caseSensitive = true
+    @State private var addedText = ""
+    @State private var addPosition: BatchRenamePosition = .before
 
     private var rule: BatchRenameRule {
         BatchRenameRule(
+            mode: mode,
+            nameFormat: nameFormat,
+            namePosition: namePosition,
+            customFormat: customFormat,
+            startNumber: startNumber,
             findText: findText,
             replacementText: replacementText,
-            prefix: prefix,
-            suffix: suffix,
-            numberingEnabled: numberingEnabled,
-            startNumber: startNumber,
-            numberDigits: numberDigits,
-            preserveExtension: preserveExtension,
-            caseStyle: caseStyle,
-            caseSensitive: caseSensitive
+            addedText: addedText,
+            addPosition: addPosition
         )
     }
 
@@ -33,86 +32,159 @@ struct BatchRenameSheet: View {
         model.batchRenamePlan(rule)
     }
 
+    private var sampleName: String? {
+        guard let item = plan.items.first else { return nil }
+        return (item.newPath as NSString).lastPathComponent
+    }
+
     var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Text("批量重命名")
-                    .font(.title2.weight(.semibold))
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("给所选项目重新命名：")
+                    .font(.headline)
                 Spacer()
                 Text("\(model.batchRenameDraft?.selectedPaths.count ?? 0) 个项目")
+                    .font(.callout)
                     .foregroundStyle(.secondary)
             }
-            .padding()
 
-            Divider()
+            Picker("", selection: $mode) {
+                ForEach(BatchRenameMode.allCases, id: \.rawValue) { item in
+                    Text(item.title).tag(item)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
 
-            Form {
-                Section("名称规则") {
-                    TextField("查找", text: $findText)
-                    TextField("替换为", text: $replacementText)
-                    HStack {
-                        TextField("前缀", text: $prefix)
-                        TextField("后缀", text: $suffix)
+            Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 9) {
+                switch mode {
+                case .format:
+                    GridRow {
+                        Text("名称格式")
+                            .foregroundStyle(.secondary)
+                        Picker("", selection: $nameFormat) {
+                            ForEach(BatchRenameNameFormat.allCases, id: \.rawValue) { item in
+                                Text(item.title).tag(item)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(width: 170)
                     }
-                    Toggle("区分大小写", isOn: $caseSensitive)
-                    Picker("字母格式", selection: $caseStyle) {
-                        ForEach(BatchRenameCaseStyle.allCases, id: \.rawValue) { style in
-                            Text(style.title).tag(style)
+                    if nameFormat == .nameAndIndex {
+                        GridRow {
+                            Text("位置")
+                                .foregroundStyle(.secondary)
+                            Picker("", selection: $namePosition) {
+                                ForEach(BatchRenamePosition.allCases, id: \.rawValue) { item in
+                                    Text(item.title).tag(item)
+                                }
+                            }
+                            .labelsHidden()
+                            .frame(width: 170)
+                        }
+                        GridRow {
+                            Text("自定义格式")
+                                .foregroundStyle(.secondary)
+                            TextField("", text: $customFormat)
+                                .textFieldStyle(.roundedBorder)
+                                .frame(width: 200)
+                        }
+                    } else if nameFormat == .name {
+                        GridRow {
+                            Text("自定义格式")
+                                .foregroundStyle(.secondary)
+                            TextField("", text: $customFormat)
+                                .textFieldStyle(.roundedBorder)
+                                .frame(width: 200)
                         }
                     }
-                    Toggle("保留扩展名", isOn: $preserveExtension)
-                }
-
-                Section("连续编号") {
-                    Toggle("添加连续编号", isOn: $numberingEnabled)
-                    HStack {
-                        Stepper("起始编号：\(startNumber)", value: $startNumber, in: 0...99999)
-                        Stepper("位数：\(numberDigits)", value: $numberDigits, in: 1...8)
+                    if nameFormat != .name {
+                        GridRow {
+                            Text("开始数字为")
+                                .foregroundStyle(.secondary)
+                            TextField("", value: $startNumber, format: .number)
+                                .textFieldStyle(.roundedBorder)
+                                .frame(width: 70)
+                        }
                     }
-                    .disabled(!numberingEnabled)
+                case .replace:
+                    GridRow {
+                        Text("查找")
+                            .foregroundStyle(.secondary)
+                        TextField("", text: $findText)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 240)
+                    }
+                    GridRow {
+                        Text("替换为")
+                            .foregroundStyle(.secondary)
+                        TextField("", text: $replacementText)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 240)
+                    }
+                case .add:
+                    GridRow {
+                        Text("添加文本")
+                            .foregroundStyle(.secondary)
+                        TextField("", text: $addedText)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 240)
+                    }
+                    GridRow {
+                        Text("位置")
+                            .foregroundStyle(.secondary)
+                        Picker("", selection: $addPosition) {
+                            ForEach(BatchRenamePosition.allCases, id: \.rawValue) { item in
+                                Text(item.title).tag(item)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(width: 170)
+                    }
                 }
             }
-            .formStyle(.grouped)
-            .frame(height: 260)
+            .frame(maxWidth: .infinity, alignment: .leading)
 
             Divider()
 
-            VStack(alignment: .leading, spacing: 6) {
-                Text("重命名预览")
-                    .font(.headline)
+            Group {
                 if let error = plan.errorMessage {
                     Text(error)
+                        .font(.callout)
                         .foregroundStyle(.red)
-                }
-                Table(plan.items) {
-                    TableColumn("原名称") { item in
-                        Text(item.oldPath)
+                        .lineLimit(2)
+                } else if let sample = sampleName {
+                    HStack(spacing: 0) {
+                        Text("示例：")
+                            .foregroundStyle(.secondary)
+                        Text(sample)
+                            .fontWeight(.medium)
                             .lineLimit(1)
+                            .truncationMode(.middle)
                     }
-                    TableColumn("新名称") { item in
-                        Text(item.newPath)
-                            .lineLimit(1)
-                    }
+                    .font(.callout)
+                } else {
+                    Text("没有选择要重命名的项目。")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
                 }
             }
-            .padding()
+            .frame(maxWidth: .infinity, minHeight: 20, alignment: .leading)
 
-            Divider()
-
-            HStack {
+            HStack(spacing: 10) {
                 Spacer()
                 Button("取消") {
                     model.batchRenameDraft = nil
                 }
                 .keyboardShortcut(.cancelAction)
-                Button("应用") {
+                Button("重命名") {
                     model.applyBatchRename(rule)
                 }
                 .keyboardShortcut(.defaultAction)
                 .disabled(!plan.isValid)
             }
-            .padding()
         }
-        .frame(width: 700, height: 620)
+        .padding(20)
+        .frame(width: 420)
     }
 }

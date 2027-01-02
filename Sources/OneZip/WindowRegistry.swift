@@ -266,6 +266,7 @@ final class ArchiveWindowManager: NSObject, NSWindowDelegate {
             rootView: MainWindowView(model: model)
                 .environmentObject(ThemeAccentStore.shared)
         )
+        hosting.sizingOptions = []
         let size = NSSize(width: 1280, height: 720)
         let window = NSWindow(
             contentRect: NSRect(origin: .zero, size: size),
@@ -283,10 +284,20 @@ final class ArchiveWindowManager: NSObject, NSWindowDelegate {
         window.isMovableByWindowBackground = true
         window.tabbingMode = .disallowed
         window.isReleasedWhenClosed = false
-        window.minSize = NSSize(width: 920, height: 600)
+        let minWidth = OneZipWindowMetrics.minimumWidth
+        let minHeight = OneZipWindowMetrics.minimumHeight
+        window.minSize = NSSize(width: minWidth, height: minHeight)
+        window.contentMinSize = NSSize(width: minWidth, height: minHeight)
         window.contentView = hosting
         window.isRestorable = false
         return window
+    }
+
+    func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize {
+        NSSize(
+            width: max(frameSize.width, OneZipWindowMetrics.minimumWidth),
+            height: max(frameSize.height, OneZipWindowMetrics.minimumHeight)
+        )
     }
 
     func windowWillClose(_ notification: Notification) {

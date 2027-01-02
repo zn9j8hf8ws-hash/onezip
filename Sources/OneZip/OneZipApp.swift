@@ -290,7 +290,7 @@ struct OneZipApp: App {
                 Button(
                     model.isInspectorVisible ? "隐藏详情" : "显示详情"
                 ) {
-                    model.isInspectorVisible.toggle()
+                    model.requestInspectorVisibility(!model.isInspectorVisible)
                 }
                 .keyboardShortcut("i", modifiers: [.command, .option])
 

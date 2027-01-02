@@ -978,6 +978,9 @@ struct MiniBrowserRepresentable: NSViewRepresentable {
         context.coordinator.view = view
         context.coordinator.scrollView = scroll
         view.update(model: model, viewMode: viewMode)
+        model.registerInlineAnchorProvider(context.coordinator.inlineAnchorToken) { [weak view] kind in
+            view?.inlineAnchor(for: kind)
+        }
         DispatchQueue.main.async {
             view.recalcFrame()
             view.window?.makeFirstResponder(view)
@@ -990,6 +993,9 @@ struct MiniBrowserRepresentable: NSViewRepresentable {
         guard let view = context.coordinator.view else { return }
         view.onHoverChange = onHoverChange
         view.update(model: model, viewMode: viewMode)
+        model.registerInlineAnchorProvider(context.coordinator.inlineAnchorToken) { [weak view] kind in
+            view?.inlineAnchor(for: kind)
+        }
         DispatchQueue.main.async {
             view.recalcFrame()
         }
@@ -998,6 +1004,7 @@ struct MiniBrowserRepresentable: NSViewRepresentable {
     @MainActor
     final class Coordinator {
         var parent: MiniBrowserRepresentable
+        let inlineAnchorToken = UUID()
         weak var view: MiniCollectionNSView?
         weak var scrollView: NSScrollView?
 
@@ -1016,6 +1023,7 @@ final class MiniCollectionNSView: NSView, NSDraggingSource {
     private weak var model: AppModel?
     private let coordinator: MiniBrowserRepresentable.Coordinator
     private var entries: [ArchiveEntry] = []
+    private var inlineHiddenEntryID: String?
     private var viewMode: BrowserViewMode = .list
     private var selection: Set<String> = []
     private var anchorIndex: Int?
@@ -1136,6 +1144,92 @@ final class MiniCollectionNSView: NSView, NSDraggingSource {
         guard let scroll = enclosingScrollView else { return }
         scroll.contentView.scroll(to: NSPoint(x: 0, y: 0))
         scroll.reflectScrolledClipView(scroll.contentView)
+    }
+
+    func setInlineEditingHidden(_ entryID: String?) {
+        inlineHiddenEntryID = entryID
+        needsDisplay = true
+    }
+
+    func inlineAnchor(for kind: InlineEditKind) -> InlineEditAnchor? {
+        guard let window,
+              window === NSApp.keyWindow || (NSApp.keyWindow == nil && window.isMainWindow),
+              let clipView = enclosingScrollView?.contentView else { return nil }
+        switch kind {
+        case .rename:
+            guard let model,
+                  model.selectedEntries.count == 1,
+                  let entry = model.selectedEntries.first,
+                  let index = entries.firstIndex(where: { $0.id == entry.id }) else { return nil }
+            let rect = rectForItem(index)
+            let local: NSRect
+            let alignment: NSTextAlignment
+            let fontSize: CGFloat
+            if viewMode == .list {
+                local = NSRect(x: rect.minX + 33, y: rect.midY - 11, width: max(80, rect.width - 150), height: 22)
+                alignment = .left
+                fontSize = 12
+            } else {
+                local = NSRect(x: rect.minX + 3, y: rect.minY + 57, width: rect.width - 6, height: 22)
+                alignment = .center
+                fontSize = 11
+            }
+            let prepare: () -> (() -> Void) = { [weak self] in
+                self?.setInlineEditingHidden(entry.id)
+                return { [weak self] in self?.setInlineEditingHidden(nil) }
+            }
+            return InlineEditAnchor(
+                hostView: clipView,
+                fieldRect: clipView.convert(local, from: self),
+                iconRect: nil,
+                alignment: alignment,
+                fontSize: fontSize,
+                textColor: .labelColor,
+                prepare: prepare
+            )
+        case .newFolder:
+            var cell = rectForItem(entries.count)
+            let candidateVisible = {
+                let fieldLocal: NSRect
+                if self.viewMode == .list {
+                    fieldLocal = NSRect(x: cell.minX + 33, y: cell.midY - 11, width: max(120, cell.width - 150), height: 22)
+                } else {
+                    fieldLocal = NSRect(x: cell.minX + 3, y: cell.minY + 57, width: cell.width - 6, height: 22)
+                }
+                return clipView.bounds.contains(clipView.convert(fieldLocal, from: self))
+            }()
+            if !candidateVisible {
+                let bounds = clipView.bounds
+                let y = clipView.isFlipped ? bounds.minY + 8 : bounds.maxY - 32
+                cell = viewMode == .list
+                    ? NSRect(x: bounds.minX + 6, y: y, width: max(180, bounds.width - 12), height: rowHeight)
+                    : NSRect(x: bounds.minX + padding, y: y, width: 92, height: iconCellHeight)
+            }
+            var iconLocal: NSRect
+            var fieldLocal: NSRect
+            let alignment: NSTextAlignment
+            let fontSize: CGFloat
+            if viewMode == .list {
+                iconLocal = NSRect(x: cell.minX + 8, y: cell.midY - 9, width: 18, height: 18)
+                fieldLocal = NSRect(x: cell.minX + 33, y: cell.midY - 11, width: max(120, cell.width - 150), height: 22)
+                alignment = .left
+                fontSize = 12
+            } else {
+                iconLocal = NSRect(x: cell.midX - 22, y: cell.minY + 8, width: 44, height: 44)
+                fieldLocal = NSRect(x: cell.minX + 3, y: cell.minY + 57, width: cell.width - 6, height: 22)
+                alignment = .center
+                fontSize = 11
+            }
+            return InlineEditAnchor(
+                hostView: clipView,
+                fieldRect: clipView.convert(fieldLocal, from: self),
+                iconRect: clipView.convert(iconLocal, from: self),
+                alignment: alignment,
+                fontSize: fontSize,
+                textColor: .labelColor,
+                prepare: nil
+            )
+        }
     }
 
     private func rectForItem(_ index: Int) -> NSRect {
@@ -1289,7 +1383,9 @@ final class MiniCollectionNSView: NSView, NSDraggingSource {
             width: max(20, nameMaxX - nameX),
             height: 16
         )
-        (entry.name as NSString).draw(in: nameRect, withAttributes: nameAttrs)
+        if inlineHiddenEntryID != entry.id {
+            (entry.name as NSString).draw(in: nameRect, withAttributes: nameAttrs)
+        }
     }
 
     private func drawIconCell(entry: ArchiveEntry, in rect: NSRect) {
@@ -1316,11 +1412,13 @@ final class MiniCollectionNSView: NSView, NSDraggingSource {
             width: rect.width - 6,
             height: 28
         )
-        (entry.name as NSString).draw(
-            with: textRect,
-            options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
-            attributes: attrs
-        )
+        if inlineHiddenEntryID != entry.id {
+            (entry.name as NSString).draw(
+                with: textRect,
+                options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
+                attributes: attrs
+            )
+        }
     }
 
     private func drawEntryIcon(_ entry: ArchiveEntry, in rect: NSRect, size: CGFloat) {
@@ -1490,22 +1588,14 @@ final class MiniCollectionNSView: NSView, NSDraggingSource {
                 anchorIndex = index
             }
             let controller = ArchiveContextMenuController(model: model!)
-            if let menu = controller.menu(for: entry) as NSMenu? {
-                // 保留控制器存活到菜单关闭后
-                associatedObject = controller
-                NSMenu.popUpContextMenu(menu, with: event, for: self)
-                return
-            }
+            controller.present(for: entry, at: event, in: self)
+            return
         } else {
             setSelection([])
             let controller = ArchiveContextMenuController(model: model!)
-            let menu = controller.menu(for: nil)
-            associatedObject = controller
-            NSMenu.popUpContextMenu(menu, with: event, for: self)
+            controller.present(for: nil, at: event, in: self)
         }
     }
-
-    private var associatedObject: AnyObject?
 
     override func otherMouseDown(with event: NSEvent) {
         super.otherMouseDown(with: event)

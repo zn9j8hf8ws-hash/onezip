@@ -13,34 +13,44 @@ extension Color {
 }
 
 enum ThemeAccent: String, CaseIterable, Identifiable {
-    case purple
-    case blue
-    case teal
-    case green
-    case orange
-    case pink
+    // 原始值沿用旧设置，升级后用户已选的主题色不会丢失。
+    case daiPurple = "daiPurple"
+    case lavender = "purple"
+    case pomegranate = "pink"
+    case indigo = "blue"
+    case emerald = "green"
+    case gamboge = "orange"
+    case rouge = "rouge"
+    case mistyTeal = "teal"
+    case nightPurple = "nightPurple"
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
-        case .purple: return "紫色"
-        case .blue: return "蓝色"
-        case .teal: return "青色"
-        case .green: return "绿色"
-        case .orange: return "橙色"
-        case .pink: return "玫红"
+        case .daiPurple: return "黛紫"
+        case .lavender: return "薰衣草紫"
+        case .pomegranate: return "石榴裙"
+        case .indigo: return "青黛"
+        case .emerald: return "翠青"
+        case .gamboge: return "鸦黄"
+        case .rouge: return "胭脂"
+        case .mistyTeal: return "烟雨青"
+        case .nightPurple: return "凝夜紫"
         }
     }
 
     var baseHex: UInt32 {
         switch self {
-        case .purple: return 0x6438E0
-        case .blue: return 0x2563EB
-        case .teal: return 0x0E7C86
-        case .green: return 0x178246
-        case .orange: return 0xC2530C
-        case .pink: return 0xC0266D
+        case .daiPurple: return 0x574266
+        case .lavender: return 0xB57EDC
+        case .pomegranate: return 0xE63946
+        case .indigo: return 0x1A3A5F
+        case .emerald: return 0x2AAE6F
+        case .gamboge: return 0xE6C24D
+        case .rouge: return 0x9D2933
+        case .mistyTeal: return 0x6A8D8C
+        case .nightPurple: return 0x422256
         }
     }
 
@@ -146,7 +156,7 @@ final class ThemeAccentStore: ObservableObject {
     private init() {
         let initial = ThemeAccent(
             rawValue: UserDefaults.standard.string(forKey: Self.defaultsKey) ?? ""
-        ) ?? .purple
+        ) ?? .lavender
         choice = initial
         palette = ThemePalette(accent: initial)
     }
@@ -156,7 +166,7 @@ final class ThemeAccentStore: ObservableObject {
     }
 
     func resetToDefault() {
-        choice = .purple
+        choice = .lavender
     }
 
     private static func refresh(view: NSView) {

@@ -3,6 +3,40 @@ import OneZipCore
 import QuartzCore
 import SwiftUI
 
+enum OneZipDropFeedback {
+    /// 松手落入文件夹后，给目标文件夹一个短促轻弹反馈。
+    static func playJelly(on layer: CALayer?) {
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+              let layer else { return }
+        let scaleX = CAKeyframeAnimation(keyPath: "transform.scale.x")
+        scaleX.values = [1.0, 1.10, 0.96, 1.03, 1.0]
+        scaleX.keyTimes = [0.0, 0.25, 0.50, 0.75, 1.0]
+        scaleX.duration = 0.30
+        scaleX.timingFunctions = [
+            CAMediaTimingFunction(name: .easeOut),
+            CAMediaTimingFunction(name: .easeInEaseOut),
+            CAMediaTimingFunction(name: .easeInEaseOut),
+            CAMediaTimingFunction(name: .easeIn)
+        ]
+
+        let scaleY = CAKeyframeAnimation(keyPath: "transform.scale.y")
+        scaleY.values = [1.0, 0.92, 1.05, 0.99, 1.0]
+        scaleY.keyTimes = scaleX.keyTimes
+        scaleY.duration = scaleX.duration
+        scaleY.timingFunctions = scaleX.timingFunctions
+
+        let rotation = CAKeyframeAnimation(keyPath: "transform.rotation.z")
+        rotation.values = [0.0, 0.018, -0.012, 0.006, 0.0]
+        rotation.keyTimes = scaleX.keyTimes
+        rotation.duration = scaleX.duration
+        rotation.timingFunctions = scaleX.timingFunctions
+
+        layer.add(scaleX, forKey: "onezip.jelly.scaleX")
+        layer.add(scaleY, forKey: "onezip.jelly.scaleY")
+        layer.add(rotation, forKey: "onezip.jelly.rotation")
+    }
+}
+
 struct ArchiveCollectionBrowser: NSViewRepresentable {
     @ObservedObject var model: AppModel
     @EnvironmentObject private var themeAccent: ThemeAccentStore
@@ -36,12 +70,12 @@ struct ArchiveCollectionBrowser: NSViewRepresentable {
         collectionView.onDoubleClick = { [weak coordinator = context.coordinator] indexPath in
             coordinator?.open(indexPath)
         }
-        collectionView.onRenameRequest = { [weak coordinator = context.coordinator] indexPath, point in
-            coordinator?.beginRename(indexPath: indexPath, at: point)
-        }
         collectionView.onDragEnded = {
             [weak coordinator = context.coordinator] operation, screenPoint in
             coordinator?.dragEnded(operation, screenPoint: screenPoint)
+        }
+        collectionView.onDropTargetCleared = { [weak coordinator = context.coordinator] in
+            coordinator?.clearDropTargetFolder()
         }
 
         let scrollView = NSScrollView()
@@ -57,8 +91,10 @@ struct ArchiveCollectionBrowser: NSViewRepresentable {
     }
 
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
-        context.coordinator.layout?.columns = iconColumns
-        context.coordinator.layout?.invalidateLayout()
+        if context.coordinator.appliedColumns != iconColumns {
+            context.coordinator.appliedColumns = iconColumns
+            context.coordinator.layout?.columns = iconColumns
+        }
         context.coordinator.update(model: model)
         context.coordinator.applyTheme(themeAccent.choice)
     }
@@ -74,6 +110,7 @@ struct ArchiveCollectionBrowser: NSViewRepresentable {
         private var isApplyingSelection = false
         private var lastScrollToken = UUID()
         private var scrollObserver: NSObjectProtocol?
+        var appliedColumns = 0
 
         func installScrollObserver(_ scrollView: NSScrollView) {
             let clip = scrollView.contentView
@@ -92,21 +129,16 @@ struct ArchiveCollectionBrowser: NSViewRepresentable {
         }
         private let promiseStore = ArchivePromiseStore()
         private var contextMenuController: ArchiveContextMenuController?
+        private let inlineAnchorToken = UUID()
         private var didAcceptDrop = false
         private var pendingJellyPath: String?
+        private var pendingArrivalPaths: Set<String> = []
+        private var dropTargetFolderPath: String?
         private var appliedTheme: ThemeAccent?
 
         init(model: AppModel) {
             self.model = model
             self.contextMenuController = ArchiveContextMenuController(model: model)
-        }
-
-        func beginRename(indexPath: IndexPath, at screenPoint: NSPoint) {
-            guard let model, entries.indices.contains(indexPath.item) else { return }
-            let entry = entries[indexPath.item]
-            guard model.canEditCurrentArchive, !model.isBusy else { return }
-            model.selection = [entry.id]
-            model.beginInlineRename(entry, at: screenPoint)
         }
 
         private func scrollToSelectionIfNeeded(_ model: AppModel) {
@@ -144,6 +176,9 @@ struct ArchiveCollectionBrowser: NSViewRepresentable {
             if contextMenuController == nil {
                 contextMenuController = ArchiveContextMenuController(model: model)
             }
+            model.registerInlineAnchorProvider(inlineAnchorToken) { [weak self] kind in
+                self?.inlineAnchor(for: kind)
+            }
             let newEntries = model.visibleEntries
             let dataChanged = newEntries != entries
             entries = newEntries
@@ -166,8 +201,23 @@ struct ArchiveCollectionBrowser: NSViewRepresentable {
                 collectionView.selectionIndexPaths = paths
                 isApplyingSelection = false
             }
-            collectionView.contextMenuProvider = { [weak self] indexPath in
-                self?.contextMenu(indexPath: indexPath)
+            collectionView.contextMenuProvider = { [weak self] indexPath, event in
+                self?.contextMenu(indexPath: indexPath, event: event)
+            }
+            collectionView.onSelectionChanged = { [weak self] in
+                self?.updateSelection()
+            }
+            if let archive {
+                let arrivalPaths = model.takePendingArrivalAnimationPaths(
+                    archivePath: archive.url.standardizedFileURL.path,
+                    directoryPath: model.currentPath
+                )
+                if !arrivalPaths.isEmpty {
+                    pendingArrivalPaths = arrivalPaths
+                    DispatchQueue.main.async { [weak self] in
+                        self?.animatePendingArrivalIfNeeded()
+                    }
+                }
             }
             animatePendingJellyIfNeeded()
             if lastScrollToken != model.scrollRequestToken {
@@ -204,6 +254,7 @@ struct ArchiveCollectionBrowser: NSViewRepresentable {
                 entry: entries[indexPath.item],
                 model: model
             )
+            item.isDropTarget = entries[indexPath.item].path == dropTargetFolderPath
             return item
         }
 
@@ -260,6 +311,21 @@ struct ArchiveCollectionBrowser: NSViewRepresentable {
             )
         }
 
+        private func dropTargetFolderPath(for draggingInfo: NSDraggingInfo) -> String? {
+            guard let collectionView else { return nil }
+            let point = collectionView.convert(
+                draggingInfo.draggingLocation,
+                from: nil
+            )
+            let hitIndex = collectionView.indexPathForItem(at: point)
+            guard let indexPath = hitIndex,
+                  entries.indices.contains(indexPath.item),
+                  entries[indexPath.item].isDirectory else {
+                return nil
+            }
+            return entries[indexPath.item].path
+        }
+
         func collectionView(
             _ collectionView: NSCollectionView,
             validateDrop draggingInfo: NSDraggingInfo,
@@ -276,6 +342,7 @@ struct ArchiveCollectionBrowser: NSViewRepresentable {
                   let payload = ArchiveDragPasteboard.payload(
                       from: draggingInfo.draggingPasteboard
                   ) ?? model.activeInternalDrag else {
+                setDropTargetFolder(nil)
                 return []
             }
             let sameArchive = payload.archivePath == archive.url.standardizedFileURL.path
@@ -283,10 +350,12 @@ struct ArchiveCollectionBrowser: NSViewRepresentable {
                ArchiveDragPasteboard.fileURLs(
                    from: draggingInfo.draggingPasteboard
                ).isEmpty {
+                setDropTargetFolder(nil)
                 return []
             }
-            let item = proposedIndexPath.pointee.item
-            if entries.indices.contains(item), entries[item].isDirectory {
+            let targetFolder = dropTargetFolderPath(for: draggingInfo)
+            setDropTargetFolder(targetFolder)
+            if targetFolder != nil {
                 dropOperation.pointee = .on
             } else {
                 dropOperation.pointee = .before
@@ -304,6 +373,7 @@ struct ArchiveCollectionBrowser: NSViewRepresentable {
                 "drag",
                 "collection acceptDrop item=\(indexPath.item)"
             )
+            defer { setDropTargetFolder(nil) }
             guard let model,
                   let archive,
                   archive.url.standardizedFileURL.path
@@ -313,14 +383,8 @@ struct ArchiveCollectionBrowser: NSViewRepresentable {
             guard let payload = ArchiveDragPasteboard.payload(
                 from: draggingInfo.draggingPasteboard
             ) ?? model.activeInternalDrag else { return false }
-            let destinationPath: String
-            if dropOperation == .on,
-               entries.indices.contains(indexPath.item),
-               entries[indexPath.item].isDirectory {
-                destinationPath = entries[indexPath.item].path
-            } else {
-                destinationPath = model.currentPath
-            }
+            let destinationPath = dropTargetFolderPath(for: draggingInfo)
+                ?? model.currentPath
             if payload.archivePath != archive.url.standardizedFileURL.path {
                 let urls = ArchiveDragPasteboard.fileURLs(
                     from: draggingInfo.draggingPasteboard
@@ -334,10 +398,14 @@ struct ArchiveCollectionBrowser: NSViewRepresentable {
                 didAcceptDrop = true
                 return true
             }
+            let isCopy = NSEvent.modifierFlags.contains(.option)
+            if !isCopy, destinationPath == model.currentPath {
+                animateReturn(paths: payload.entryPaths)
+            }
             model.transferArchiveEntries(
                 payload.entryPaths,
                 to: destinationPath,
-                copy: NSEvent.modifierFlags.contains(.option),
+                copy: isCopy,
                 archive: archive,
                 onSuccess: { [weak self] in
                     self?.scheduleJelly(for: destinationPath)
@@ -353,6 +421,7 @@ struct ArchiveCollectionBrowser: NSViewRepresentable {
         }
 
         func dragEnded(_ operation: NSDragOperation, screenPoint: NSPoint) {
+            setDropTargetFolder(nil)
             guard let model else { return }
             if didAcceptDrop {
                 didAcceptDrop = false
@@ -377,6 +446,9 @@ struct ArchiveCollectionBrowser: NSViewRepresentable {
             } else if operation.contains(.delete) {
                 model.deleteSelectedEntries()
             } else if operation.isEmpty {
+                if let payload = model.activeInternalDrag {
+                    animateReturn(paths: payload.entryPaths)
+                }
                 model.cancelPendingDragPreparations()
             }
             model.endInternalDrag()
@@ -395,6 +467,29 @@ struct ArchiveCollectionBrowser: NSViewRepresentable {
                 return nil
             }
             return entries[indexPath.item].path
+        }
+
+        func clearDropTargetFolder() {
+            setDropTargetFolder(nil)
+        }
+
+        private func setDropTargetFolder(_ path: String?) {
+            guard dropTargetFolderPath != path else { return }
+            updateDropTargetItem(path: dropTargetFolderPath, highlighted: false)
+            dropTargetFolderPath = path
+            updateDropTargetItem(path: path, highlighted: true)
+        }
+
+        private func updateDropTargetItem(path: String?, highlighted: Bool) {
+            guard let path,
+                  let collectionView,
+                  let index = entries.firstIndex(where: { $0.path == path }),
+                  let item = collectionView.item(
+                      at: IndexPath(item: index, section: 0)
+                  ) as? ArchiveCollectionItem else {
+                return
+            }
+            item.isDropTarget = highlighted
         }
 
         private func scheduleJelly(for path: String) {
@@ -425,6 +520,52 @@ struct ArchiveCollectionBrowser: NSViewRepresentable {
             }
         }
 
+        private func animateReturn(paths: [String]) {
+            guard let collectionView else { return }
+            collectionView.layoutSubtreeIfNeeded()
+            var count = 0
+            for path in paths {
+                guard let index = entries.firstIndex(where: { $0.path == path }),
+                      let item = collectionView.item(
+                          at: IndexPath(item: index, section: 0)
+                      ) as? ArchiveCollectionItem else {
+                    continue
+                }
+                item.animateReturn()
+                count += 1
+            }
+            if count > 0 {
+                OneZipDiagnostics.log(
+                    "drag",
+                    "collection return animation count=\(count)"
+                )
+            }
+        }
+
+        private func animatePendingArrivalIfNeeded() {
+            guard let collectionView, !pendingArrivalPaths.isEmpty else { return }
+            let paths = pendingArrivalPaths
+            pendingArrivalPaths.removeAll()
+            collectionView.layoutSubtreeIfNeeded()
+            var count = 0
+            for path in paths {
+                guard let index = entries.firstIndex(where: { $0.path == path }),
+                      let item = collectionView.item(
+                          at: IndexPath(item: index, section: 0)
+                      ) as? ArchiveCollectionItem else {
+                    continue
+                }
+                item.animateArrival()
+                count += 1
+            }
+            if count > 0 {
+                OneZipDiagnostics.log(
+                    "drag",
+                    "collection arrival animation count=\(count)"
+                )
+            }
+        }
+
         private func updateSelection() {
             guard !isApplyingSelection,
                   let model,
@@ -437,19 +578,114 @@ struct ArchiveCollectionBrowser: NSViewRepresentable {
             model.selection = Set(selected)
         }
 
-        private func contextMenu(indexPath: IndexPath?) -> NSMenu? {
-            guard let model, let collectionView else { return nil }
+        private func inlineAnchor(for kind: InlineEditKind) -> InlineEditAnchor? {
+            guard let collectionView,
+                  let window = collectionView.window,
+                  window === NSApp.keyWindow || (NSApp.keyWindow == nil && window.isMainWindow),
+                  let clipView = collectionView.enclosingScrollView?.contentView else { return nil }
+            switch kind {
+            case .rename:
+                guard let model,
+                      model.selectedEntries.count == 1,
+                      let entry = model.selectedEntries.first,
+                      let index = entries.firstIndex(where: { $0.id == entry.id }) else { return nil }
+                let indexPath = IndexPath(item: index, section: 0)
+                if let item = collectionView.item(at: indexPath) as? ArchiveCollectionItem {
+                    var rect = clipView.convert(item.nameLabelRect(in: collectionView), from: collectionView)
+                    let extra = max(0, 120 - rect.width)
+                    rect.origin.x -= extra / 2
+                    rect.size.width += extra
+                    let prepare: () -> (() -> Void) = { [weak item] in
+                        item?.setInlineEditingHidden(true)
+                        return { [weak item] in item?.setInlineEditingHidden(false) }
+                    }
+                    return InlineEditAnchor(
+                        hostView: clipView,
+                        fieldRect: rect,
+                        iconRect: nil,
+                        alignment: .center,
+                        fontSize: 14,
+                        textColor: .labelColor,
+                        prepare: prepare
+                    )
+                }
+                guard let attrs = collectionView.layoutAttributesForItem(at: indexPath) else { return nil }
+                let frame = attrs.frame
+                let local = NSRect(
+                    x: frame.minX + 4,
+                    y: collectionView.isFlipped ? frame.maxY - 30 : frame.minY + 8,
+                    width: max(100, frame.width - 8),
+                    height: 22
+                )
+                return InlineEditAnchor(
+                    hostView: clipView,
+                    fieldRect: clipView.convert(local, from: collectionView),
+                    iconRect: nil,
+                    alignment: .center,
+                    fontSize: 14,
+                    textColor: .labelColor,
+                    prepare: nil
+                )
+            case .newFolder:
+                var fieldRect: NSRect?
+                var iconRect: NSRect?
+                if let layout {
+                    let columns = max(1, min(8, max(3, layout.columns)))
+                    let index = entries.count
+                    let row = index / columns
+                    let column = index % columns
+                    let itemWidth = layout.itemSize.width
+                    let itemHeight = layout.itemSize.height
+                    let x = layout.sectionInset.left + CGFloat(column) * (itemWidth + layout.minimumInteritemSpacing) + 2
+                    let y = layout.sectionInset.top + CGFloat(row) * (itemHeight + layout.minimumLineSpacing) + 2
+                    let cell = NSRect(x: x, y: y, width: itemWidth, height: itemHeight)
+                    let label = NSRect(
+                        x: cell.minX + 4,
+                        y: collectionView.isFlipped ? cell.maxY - 30 : cell.minY + 8,
+                        width: max(100, cell.width - 8),
+                        height: 22
+                    )
+                    let candidateField = clipView.convert(label, from: collectionView)
+                    if clipView.bounds.contains(candidateField) {
+                        fieldRect = candidateField
+                        let iconLocal = NSRect(x: cell.midX - 48, y: cell.minY + 10, width: 96, height: 96)
+                        iconRect = clipView.convert(iconLocal, from: collectionView)
+                    }
+                }
+                if fieldRect == nil {
+                    let bounds = clipView.bounds
+                    let fieldY = clipView.isFlipped ? bounds.minY + 130 : bounds.maxY - 152
+                    let fallbackField = NSRect(x: bounds.midX - 80, y: fieldY, width: 160, height: 22)
+                    fieldRect = fallbackField
+                    let iconY = clipView.isFlipped ? fieldY - 104 : fieldY + 26
+                    iconRect = NSRect(x: bounds.midX - 48, y: iconY, width: 96, height: 96)
+                }
+                return InlineEditAnchor(
+                    hostView: clipView,
+                    fieldRect: fieldRect!,
+                    iconRect: iconRect,
+                    alignment: .center,
+                    fontSize: 14,
+                    textColor: .labelColor,
+                    prepare: nil
+                )
+            }
+        }
+
+        private func contextMenu(indexPath: IndexPath?, event: NSEvent) {
+            guard let model, let collectionView else { return }
             guard let indexPath, entries.indices.contains(indexPath.item) else {
                 model.selection = []
                 collectionView.selectionIndexPaths = []
-                return contextMenuController?.menu(for: nil)
+                contextMenuController?.present(for: nil, at: event, in: collectionView)
+                return
             }
             let entry = entries[indexPath.item]
             if !model.selection.contains(entry.id) {
                 model.selection = [entry.id]
                 collectionView.selectionIndexPaths = [indexPath]
             }
-            return contextMenuController?.menu(for: entry)
+            contextMenuController?.present(for: entry, at: event, in: collectionView)
         }
     }
 }
@@ -485,69 +721,39 @@ private final class AdaptiveCollectionFlowLayout: NSCollectionViewFlowLayout {
         super.prepare()
     }
 
+    private var lastLayoutWidth: CGFloat = 0
+
     override func shouldInvalidateLayout(forBoundsChange newBounds: NSRect) -> Bool {
-        true
+        // 滚动只改变 bounds 原点，不能因此让整个图标网格重新布局；只有宽度变化（窗口/列数变化）才失效。
+        guard abs(newBounds.width - lastLayoutWidth) > 0.5 else { return false }
+        lastLayoutWidth = newBounds.width
+        return true
     }
 }
 
 private final class ArchiveCollectionView: NSCollectionView {
     var onDoubleClick: ((IndexPath) -> Void)?
-    var onRenameRequest: ((IndexPath, NSPoint) -> Void)?
-    private var pendingRenameIndex: IndexPath?
-    private var pendingRenamePoint = NSPoint.zero
     var onDragEnded: ((NSDragOperation, NSPoint) -> Void)?
-    var contextMenuProvider: ((IndexPath?) -> NSMenu?)?
+    var onDropTargetCleared: (() -> Void)?
+    var contextMenuProvider: ((IndexPath?, NSEvent) -> Void)?
+    var onSelectionChanged: (() -> Void)?
     private var selectionOrigin: NSPoint?
     private var initialSelection: Set<IndexPath> = []
     private let rubberBandView = CollectionRubberBandView()
-
-    private var pendingRenameWorkItem: DispatchWorkItem?
-
-    private func cancelPendingRename() {
-        pendingRenameWorkItem?.cancel()
-        pendingRenameWorkItem = nil
-        pendingRenameIndex = nil
-    }
-
-    private func scheduleRenameIfNeeded() {
-        guard let indexPath = pendingRenameIndex else { return }
-        let point = pendingRenamePoint
-        pendingRenameWorkItem?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            guard let self, self.pendingRenameIndex == indexPath else { return }
-            self.pendingRenameIndex = nil
-            self.pendingRenameWorkItem = nil
-            self.onRenameRequest?(indexPath, point)
-        }
-        pendingRenameWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.28, execute: work)
-    }
 
     override func mouseDown(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
         let indexPath = indexPathForItem(at: point)
         if event.clickCount == 2, let indexPath {
-            cancelPendingRename()
             cancelRubberBandSelection()
             onDoubleClick?(indexPath)
             return
         }
-        if let indexPath {
-            if event.clickCount == 1,
-               selectionIndexPaths.contains(indexPath),
-               event.modifierFlags.intersection([.command, .shift, .option, .control]).isEmpty,
-               let window = event.window {
-                pendingRenameIndex = indexPath
-                pendingRenamePoint = window.convertPoint(toScreen: event.locationInWindow)
-            } else {
-                pendingRenameIndex = nil
-            }
+        if indexPath != nil {
             cancelRubberBandSelection()
             super.mouseDown(with: event)
-            scheduleRenameIfNeeded()
             return
         }
-        cancelPendingRename()
 
         window?.makeFirstResponder(self)
         selectionOrigin = point
@@ -557,6 +763,7 @@ private final class ArchiveCollectionView: NSCollectionView {
         initialSelection = extend ? selectionIndexPaths : []
         if !extend {
             selectionIndexPaths = []
+            onSelectionChanged?()
         }
         rubberBandView.frame = NSRect(origin: point, size: .zero)
         if rubberBandView.superview == nil {
@@ -585,12 +792,16 @@ private final class ArchiveCollectionView: NSCollectionView {
             }
         }
         selectionIndexPaths = selected
+        onSelectionChanged?()
         autoscroll(with: event)
     }
 
     override func mouseUp(with event: NSEvent) {
+        guard selectionOrigin != nil else {
+            super.mouseUp(with: event)
+            return
+        }
         cancelRubberBandSelection()
-        super.mouseUp(with: event)
     }
 
     private func cancelRubberBandSelection() {
@@ -599,10 +810,18 @@ private final class ArchiveCollectionView: NSCollectionView {
         rubberBandView.removeFromSuperview()
     }
 
+    override func rightMouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(self)
+        let point = convert(event.locationInWindow, from: nil)
+        let indexPath = indexPathForItem(at: point)
+        contextMenuProvider?(indexPath, event)
+    }
+
     override func menu(for event: NSEvent) -> NSMenu? {
         let point = convert(event.locationInWindow, from: nil)
         let indexPath = indexPathForItem(at: point)
-        return contextMenuProvider?(indexPath)
+        contextMenuProvider?(indexPath, event)
+        return nil
     }
 
     override func draggingSession(
@@ -617,6 +836,16 @@ private final class ArchiveCollectionView: NSCollectionView {
         )
         onDragEnded?(operation, screenPoint)
     }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        super.draggingExited(sender)
+        onDropTargetCleared?()
+    }
+
+    override func draggingEnded(_ sender: NSDraggingInfo) {
+        super.draggingEnded(sender)
+        onDropTargetCleared?()
+    }
 }
 
 private final class ArchiveCollectionItem: NSCollectionViewItem {
@@ -630,9 +859,19 @@ private final class ArchiveCollectionItem: NSCollectionViewItem {
     private var currentName = ""
     private var hoverController: ArchiveHoverPreviewController?
     private var isEditHighlightedFlag = false
+    private var isDropTargetFlag = false
 
     override var isSelected: Bool {
         didSet {
+            updateBackground()
+        }
+    }
+
+    var isDropTarget: Bool {
+        get { isDropTargetFlag }
+        set {
+            guard isDropTargetFlag != newValue else { return }
+            isDropTargetFlag = newValue
             updateBackground()
         }
     }
@@ -643,8 +882,11 @@ private final class ArchiveCollectionItem: NSCollectionViewItem {
         iconContainer.wantsLayer = true
         iconContainer.layer?.cornerRadius = 10
         iconContainer.layer?.cornerCurve = .continuous
+        let accent = OneZipTheme.nsAccent
         if isEditHighlightedFlag {
             iconContainer.layer?.backgroundColor = NSColor.systemGreen.withAlphaComponent(0.16).cgColor
+        } else if isDropTargetFlag {
+            iconContainer.layer?.backgroundColor = accent.withAlphaComponent(isSelected ? 0.22 : 0.14).cgColor
         } else if isSelected {
             var selectedColor = OneZipTheme.nsSelectedIconTint
             view.effectiveAppearance.performAsCurrentDrawingAppearance {
@@ -653,6 +895,13 @@ private final class ArchiveCollectionItem: NSCollectionViewItem {
             iconContainer.layer?.backgroundColor = selectedColor.cgColor
         } else {
             iconContainer.layer?.backgroundColor = NSColor.clear.cgColor
+        }
+        if isDropTargetFlag {
+            iconContainer.layer?.borderWidth = 2
+            iconContainer.layer?.borderColor = accent.withAlphaComponent(0.9).cgColor
+        } else {
+            iconContainer.layer?.borderWidth = 0
+            iconContainer.layer?.borderColor = NSColor.clear.cgColor
         }
         let font = NSFont.systemFont(
             ofSize: 14,
@@ -663,6 +912,14 @@ private final class ArchiveCollectionItem: NSCollectionViewItem {
         nameLabel.isSelectedStyle = isSelected
         nameLabel.displayText = currentName
         nameLabel.needsDisplay = true
+    }
+
+    func nameLabelRect(in targetView: NSView) -> NSRect {
+        targetView.convert(nameLabel.bounds, from: nameLabel)
+    }
+
+    func setInlineEditingHidden(_ hidden: Bool) {
+        nameLabel.isHidden = hidden
     }
 
     override func loadView() {
@@ -682,6 +939,11 @@ private final class ArchiveCollectionItem: NSCollectionViewItem {
         nameLabel.maximumNumberOfLines = 1
         nameLabel.cell?.truncatesLastVisibleLine = true
         nameLabel.font = .systemFont(ofSize: 14)
+        // 图标/文字等子视图不参与拖拽目标判定，避免拖到文件夹图标上时夺走拖拽焦点。
+        root.unregisterDraggedTypes()
+        iconContainer.unregisterDraggedTypes()
+        iconView.unregisterDraggedTypes()
+        nameLabel.unregisterDraggedTypes()
         iconContainer.addSubview(iconView)
         root.addSubview(iconContainer)
         root.addSubview(nameLabel)
@@ -728,6 +990,8 @@ private final class ArchiveCollectionItem: NSCollectionViewItem {
         currentName = ""
         hoverController?.endHover()
         hoverController = nil
+        isDropTargetFlag = false
+        updateBackground()
         iconView.image = nil
     }
 
@@ -765,35 +1029,44 @@ private final class ArchiveCollectionItem: NSCollectionViewItem {
     }
 
     func animateJelly() {
+        OneZipDropFeedback.playJelly(on: view.layer)
+    }
+
+    func animateReturn() {
         guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
             return
         }
-        let scaleX = CAKeyframeAnimation(keyPath: "transform.scale.x")
-        scaleX.values = [1.0, 1.10, 0.96, 1.03, 1.0]
-        scaleX.keyTimes = [0.0, 0.25, 0.50, 0.75, 1.0]
-        scaleX.duration = 0.30
-        scaleX.timingFunctions = [
+        let scale = CAKeyframeAnimation(keyPath: "transform.scale")
+        scale.values = [1.0, 0.95, 1.03, 1.0]
+        scale.keyTimes = [0.0, 0.28, 0.68, 1.0]
+        scale.duration = 0.22
+        scale.timingFunctions = [
+            CAMediaTimingFunction(name: .easeIn),
             CAMediaTimingFunction(name: .easeOut),
-            CAMediaTimingFunction(name: .easeInEaseOut),
-            CAMediaTimingFunction(name: .easeInEaseOut),
-            CAMediaTimingFunction(name: .easeIn)
+            CAMediaTimingFunction(name: .easeInEaseOut)
         ]
+        view.layer?.add(scale, forKey: "onezip.return.scale")
+    }
 
-        let scaleY = CAKeyframeAnimation(keyPath: "transform.scale.y")
-        scaleY.values = [1.0, 0.92, 1.05, 0.99, 1.0]
-        scaleY.keyTimes = scaleX.keyTimes
-        scaleY.duration = scaleX.duration
-        scaleY.timingFunctions = scaleX.timingFunctions
-
-        let rotation = CAKeyframeAnimation(keyPath: "transform.rotation.z")
-        rotation.values = [0.0, 0.018, -0.012, 0.006, 0.0]
-        rotation.keyTimes = scaleX.keyTimes
-        rotation.duration = scaleX.duration
-        rotation.timingFunctions = scaleX.timingFunctions
-
-        view.layer?.add(scaleX, forKey: "onezip.jelly.scaleX")
-        view.layer?.add(scaleY, forKey: "onezip.jelly.scaleY")
-        view.layer?.add(rotation, forKey: "onezip.jelly.rotation")
+    func animateArrival() {
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+            return
+        }
+        let scale = CAKeyframeAnimation(keyPath: "transform.scale")
+        scale.values = [0.92, 1.03, 1.0]
+        scale.keyTimes = [0.0, 0.65, 1.0]
+        scale.duration = 0.24
+        scale.timingFunctions = [
+            CAMediaTimingFunction(name: .easeOut),
+            CAMediaTimingFunction(name: .easeInEaseOut)
+        ]
+        let opacity = CABasicAnimation(keyPath: "opacity")
+        opacity.fromValue = 0.0
+        opacity.toValue = 1.0
+        opacity.duration = 0.18
+        opacity.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        view.layer?.add(scale, forKey: "onezip.arrival.scale")
+        view.layer?.add(opacity, forKey: "onezip.arrival.opacity")
     }
 
 }
@@ -871,25 +1144,32 @@ private final class ArchiveNameLabel: NSTextField {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        if isSelectedStyle, !displayText.isEmpty, currentEditor() == nil {
-            let textSize = (displayText as NSString).size(withAttributes: [
-                .font: font ?? NSFont.systemFont(ofSize: 14),
-                .foregroundColor: NSColor.white
-            ])
-            let pillRect = NSRect(
-                x: max(0, (bounds.width - textSize.width) / 2 - 8),
-                y: max(0, (bounds.height - textSize.height) / 2 - 2),
-                width: min(bounds.width, textSize.width + 16),
-                height: textSize.height + 4
-            )
-            OneZipTheme.nsAccent.setFill()
-            NSBezierPath(
-                roundedRect: pillRect,
-                xRadius: 5,
-                yRadius: 5
-            ).fill()
+        guard isSelectedStyle, !displayText.isEmpty, currentEditor() == nil else {
+            super.draw(dirtyRect)
+            return
         }
+        let labelFont = font ?? NSFont.systemFont(ofSize: 14)
+        let textSize = (displayText as NSString).size(withAttributes: [
+            .font: labelFont,
+            .foregroundColor: NSColor.white
+        ])
+        let pillRect = NSRect(
+            x: max(0, (bounds.width - textSize.width) / 2 - 8),
+            y: max(0, (bounds.height - textSize.height) / 2 - 2),
+            width: min(bounds.width, textSize.width + 16),
+            height: textSize.height + 4
+        )
+        OneZipTheme.nsAccent.setFill()
+        NSBezierPath(
+            roundedRect: pillRect,
+            xRadius: 5,
+            yRadius: 5
+        ).fill()
+        NSGraphicsContext.saveGraphicsState()
+        let verticalOffset = max(0, (bounds.height - textSize.height) / 2)
+        NSGraphicsContext.current?.cgContext.translateBy(x: 0, y: verticalOffset)
         super.draw(dirtyRect)
+        NSGraphicsContext.restoreGraphicsState()
     }
 }
 

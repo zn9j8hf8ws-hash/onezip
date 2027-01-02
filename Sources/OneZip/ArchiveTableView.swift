@@ -1,5 +1,6 @@
 import AppKit
 import OneZipCore
+import QuartzCore
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -29,14 +30,14 @@ struct ArchiveTableView: NSViewRepresentable {
         tableView.onDoubleClickRow = { [weak coordinator = context.coordinator] row in
             coordinator?.openRow(row)
         }
-        tableView.onRenameRow = { [weak coordinator = context.coordinator] row, point in
-            coordinator?.beginRename(row: row, at: point)
-        }
         tableView.onDragEnded = { [weak coordinator = context.coordinator] operation in
             coordinator?.dragEnded(operation)
         }
-        tableView.onContextMenu = { [weak coordinator = context.coordinator] row in
-            coordinator?.contextMenu(row: row)
+        tableView.onDropTargetCleared = { [weak coordinator = context.coordinator] in
+            coordinator?.clearDropTarget()
+        }
+        tableView.onContextMenu = { [weak coordinator = context.coordinator] row, event in
+            coordinator?.contextMenu(row: row, event: event)
         }
         tableView.setDraggingSourceOperationMask([.copy, .delete], forLocal: false)
         tableView.setDraggingSourceOperationMask([.copy, .move], forLocal: true)
@@ -99,12 +100,17 @@ struct ArchiveTableView: NSViewRepresentable {
         weak var scrollView: NSScrollView?
         private var rows: [ArchiveListRow] = []
         private var archive: ArchiveContents?
+        private var lastViewportWidth: CGFloat = 0
+        private var hasNewFolderPlaceholder = false
         private let promiseStore = ArchivePromiseStore()
         private var contextMenuController: ArchiveContextMenuController?
+        private let inlineAnchorToken = UUID()
         private var isApplyingSelection = false
         private var isApplyingSort = false
         private var lastScrollToken = UUID()
         private var scrollObserver: NSObjectProtocol?
+        private var dropTargetRow: Int?
+        private var pendingJellyPath: String?
 
         func installScrollObserver(_ scrollView: NSScrollView) {
             let clip = scrollView.contentView
@@ -180,14 +186,6 @@ struct ArchiveTableView: NSViewRepresentable {
             self.contextMenuController = ArchiveContextMenuController(model: model)
         }
 
-        func beginRename(row: Int, at screenPoint: NSPoint) {
-            guard let model, model.listRows.indices.contains(row) else { return }
-            let entry = model.listRows[row].entry
-            guard model.canEditCurrentArchive, !model.isBusy else { return }
-            model.selection = [entry.id]
-            model.beginInlineRename(entry, at: screenPoint)
-        }
-
         private func scrollToSelectionIfNeeded(_ model: AppModel) {
             guard let tableView, let scrollView, lastScrollToken != model.scrollRequestToken else { return }
             lastScrollToken = model.scrollRequestToken
@@ -213,42 +211,65 @@ struct ArchiveTableView: NSViewRepresentable {
             if contextMenuController == nil {
                 contextMenuController = ArchiveContextMenuController(model: model)
             }
-            rows = model.listRows
+            model.registerInlineAnchorProvider(inlineAnchorToken) { [weak self] kind in
+                self?.inlineAnchor(for: kind)
+            }
+            let newRows = model.listRows
+            let rowsChanged = newRows != rows
+            rows = newRows
             archive = model.archive
             guard let tableView else { return }
             if !isApplyingSort {
-                isApplyingSort = true
-                tableView.sortDescriptors = [
-                    NSSortDescriptor(
-                        key: model.sortField.rawValue,
-                        ascending: model.sortAscending
-                    )
-                ]
-                isApplyingSort = false
+                let current = tableView.sortDescriptors.first
+                if current?.key != model.sortField.rawValue || current?.ascending != model.sortAscending {
+                    isApplyingSort = true
+                    tableView.sortDescriptors = [
+                        NSSortDescriptor(
+                            key: model.sortField.rawValue,
+                            ascending: model.sortAscending
+                        )
+                    ]
+                    isApplyingSort = false
+                }
             }
             isApplyingSelection = true
-            tableView.reloadData()
+            if rowsChanged {
+                tableView.reloadData()
+            }
             let indexes = IndexSet(
                 rows.indices.filter { model.selection.contains(rows[$0].entry.id) }
             )
-            tableView.selectRowIndexes(indexes, byExtendingSelection: false)
+            if tableView.selectedRowIndexes != indexes {
+                tableView.selectRowIndexes(indexes, byExtendingSelection: false)
+            }
             if let scrollView {
                 let rowHeight = tableView.rowHeight + tableView.intercellSpacing.height
-                let contentHeight = CGFloat(rows.count) * rowHeight
-                let viewportHeight = scrollView.contentView.bounds.height
-                tableView.frame = NSRect(
-                    x: 0,
-                    y: 0,
-                    width: scrollView.contentView.bounds.width,
-                    height: max(contentHeight, viewportHeight)
-                )
+                let contentHeight = CGFloat(rows.count + (hasNewFolderPlaceholder ? 1 : 0)) * rowHeight
+                let viewport = scrollView.contentView.bounds
+                if rowsChanged || abs(viewport.width - lastViewportWidth) > 0.5 {
+                    lastViewportWidth = viewport.width
+                    let target = NSRect(
+                        x: 0,
+                        y: 0,
+                        width: viewport.width,
+                        height: max(contentHeight, viewport.height)
+                    )
+                    if tableView.frame != target {
+                        tableView.frame = target
+                    }
+                }
             }
             isApplyingSelection = false
+            animatePendingJellyIfNeeded()
             scrollToSelectionIfNeeded(model)
         }
 
         func numberOfRows(in tableView: NSTableView) -> Int {
-            rows.count
+            rows.count + (hasNewFolderPlaceholder ? 1 : 0)
+        }
+
+        func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool {
+            row < rows.count
         }
 
         func tableView(
@@ -256,14 +277,17 @@ struct ArchiveTableView: NSViewRepresentable {
             rowViewForRow row: Int
         ) -> NSTableRowView? {
             let identifier = NSUserInterfaceItemIdentifier("ArchiveTableRowView")
-            if let view = tableView.makeView(
+            let view: ArchiveTableRowView
+            if let reused = tableView.makeView(
                 withIdentifier: identifier,
                 owner: self
             ) as? ArchiveTableRowView {
-                return view
+                view = reused
+            } else {
+                view = ArchiveTableRowView()
+                view.identifier = identifier
             }
-            let view = ArchiveTableRowView()
-            view.identifier = identifier
+            view.isDropTargetRow = (row == dropTargetRow)
             return view
         }
 
@@ -272,9 +296,17 @@ struct ArchiveTableView: NSViewRepresentable {
             viewFor tableColumn: NSTableColumn?,
             row: Int
         ) -> NSView? {
-            guard rows.indices.contains(row), let model, let tableColumn else {
-                return nil
+            guard let model, let tableColumn else { return nil }
+            if row >= rows.count {
+                let id = NSUserInterfaceItemIdentifier("ArchiveTablePlaceholderCell")
+                if let reused = tableView.makeView(withIdentifier: id, owner: nil) {
+                    return reused
+                }
+                let cell = NSTableCellView()
+                cell.identifier = id
+                return cell
             }
+            guard rows.indices.contains(row) else { return nil }
             let listRow = rows[row]
             let entry = listRow.entry
             switch tableColumn.identifier.rawValue {
@@ -387,6 +419,7 @@ struct ArchiveTableView: NSViewRepresentable {
                   let payload = ArchiveDragPasteboard.payload(
                       from: info.draggingPasteboard
                   ) ?? model.activeInternalDrag else {
+                setDropTargetRow(nil)
                 return []
             }
             let sameArchive = payload.archivePath == archive.url.standardizedFileURL.path
@@ -394,12 +427,15 @@ struct ArchiveTableView: NSViewRepresentable {
                ArchiveDragPasteboard.fileURLs(
                    from: info.draggingPasteboard
                ).isEmpty {
+                setDropTargetRow(nil)
                 return []
             }
             if rows.indices.contains(row), rows[row].entry.isDirectory {
                 tableView.setDropRow(row, dropOperation: .on)
+                setDropTargetRow(row)
             } else {
                 tableView.setDropRow(-1, dropOperation: .on)
+                setDropTargetRow(nil)
             }
             if !sameArchive { return .copy }
             return NSEvent.modifierFlags.contains(.option) ? .copy : .move
@@ -433,6 +469,7 @@ struct ArchiveTableView: NSViewRepresentable {
                 "drag",
                 "table acceptDrop row=\(row) operation=\(dropOperation.rawValue)"
             )
+            defer { setDropTargetRow(nil) }
             guard let model,
                   let archive,
                   archive.url.standardizedFileURL.path
@@ -443,12 +480,15 @@ struct ArchiveTableView: NSViewRepresentable {
                 from: info.draggingPasteboard
             ) ?? model.activeInternalDrag else { return false }
             let destinationPath: String
+            let droppedOnFolder: Bool
             if dropOperation == .on,
                rows.indices.contains(row),
                rows[row].entry.isDirectory {
                 destinationPath = rows[row].entry.path
+                droppedOnFolder = true
             } else {
                 destinationPath = model.currentPath
+                droppedOnFolder = false
             }
             if payload.archivePath != archive.url.standardizedFileURL.path {
                 let urls = ArchiveDragPasteboard.fileURLs(
@@ -466,7 +506,11 @@ struct ArchiveTableView: NSViewRepresentable {
                 payload.entryPaths,
                 to: destinationPath,
                 copy: NSEvent.modifierFlags.contains(.option),
-                archive: archive
+                archive: archive,
+                onSuccess: { [weak self] in
+                    guard droppedOnFolder else { return }
+                    self?.scheduleJelly(for: destinationPath)
+                }
             )
             return true
         }
@@ -478,7 +522,51 @@ struct ArchiveTableView: NSViewRepresentable {
             model.enter(rows[row].entry)
         }
 
+        func clearDropTarget() {
+            setDropTargetRow(nil)
+        }
+
+        private func setDropTargetRow(_ row: Int?) {
+            guard dropTargetRow != row else { return }
+            let previous = dropTargetRow
+            dropTargetRow = row
+            applyDropHighlight(toRow: previous, highlighted: false)
+            applyDropHighlight(toRow: row, highlighted: true)
+        }
+
+        private func applyDropHighlight(toRow row: Int?, highlighted: Bool) {
+            guard let row,
+                  let tableView,
+                  let rowView = tableView.rowView(
+                      atRow: row,
+                      makeIfNecessary: false
+                  ) as? ArchiveTableRowView else { return }
+            rowView.isDropTargetRow = highlighted
+        }
+
+        private func scheduleJelly(for path: String) {
+            pendingJellyPath = path
+            DispatchQueue.main.async { [weak self] in
+                self?.animatePendingJellyIfNeeded()
+            }
+        }
+
+        private func animatePendingJellyIfNeeded() {
+            guard let pendingJellyPath,
+                  let tableView,
+                  let index = rows.firstIndex(where: {
+                      $0.entry.path == pendingJellyPath && $0.entry.isDirectory
+                  }),
+                  let rowView = tableView.rowView(
+                      atRow: index,
+                      makeIfNecessary: false
+                  ) as? ArchiveTableRowView else { return }
+            self.pendingJellyPath = nil
+            rowView.animateJelly()
+        }
+
         func dragEnded(_ operation: NSDragOperation) {
+            setDropTargetRow(nil)
             guard let model else { return }
             if operation.contains(.delete) {
                 model.deleteSelectedEntries()
@@ -488,19 +576,120 @@ struct ArchiveTableView: NSViewRepresentable {
             model.endInternalDrag()
         }
 
-        func contextMenu(row: Int?) -> NSMenu? {
-            guard let model, let tableView else { return nil }
+        private func inlineAnchor(for kind: InlineEditKind) -> InlineEditAnchor? {
+            guard let tableView,
+                  let window = tableView.window,
+                  window === NSApp.keyWindow || (NSApp.keyWindow == nil && window.isMainWindow),
+                  let clipView = scrollView?.contentView ?? tableView.enclosingScrollView?.contentView else { return nil }
+            switch kind {
+            case .rename:
+                guard let model,
+                      model.selectedEntries.count == 1,
+                      let entry = model.selectedEntries.first,
+                      let row = rows.firstIndex(where: { $0.entry.id == entry.id }) else { return nil }
+                if let cell = tableView.view(atColumn: 0, row: row, makeIfNecessary: false) as? ArchiveNameCellView {
+                    let rect = clipView.convert(cell.nameLabelRect(in: tableView), from: tableView)
+                    let prepare: () -> (() -> Void) = { [weak cell] in
+                        cell?.setInlineEditingHidden(true)
+                        return { [weak cell] in cell?.setInlineEditingHidden(false) }
+                    }
+                    return InlineEditAnchor(
+                        hostView: clipView,
+                        fieldRect: rect,
+                        iconRect: nil,
+                        alignment: .left,
+                        fontSize: 13,
+                        textColor: .labelColor,
+                        prepare: prepare
+                    )
+                }
+                let rowRect = tableView.rect(ofRow: row)
+                let fallback = NSRect(
+                    x: rowRect.minX + 34,
+                    y: rowRect.midY - 11,
+                    width: max(120, min(rowRect.width - 50, 280)),
+                    height: 22
+                )
+                return InlineEditAnchor(
+                    hostView: clipView,
+                    fieldRect: clipView.convert(fallback, from: tableView),
+                    iconRect: nil,
+                    alignment: .left,
+                    fontSize: 13,
+                    textColor: .labelColor,
+                    prepare: nil
+                )
+            case .newFolder:
+                // 真正追加一行占位行，输入框跟随表格滚动，不会盖住已有项目。
+                setNewFolderPlaceholder(true)
+                let row = rows.count
+                tableView.layoutSubtreeIfNeeded()
+                tableView.scrollRowToVisible(row)
+                tableView.layoutSubtreeIfNeeded()
+                let rowRect = tableView.rect(ofRow: row)
+                let iconLocal = NSRect(x: 19, y: rowRect.midY - 10, width: 20, height: 20)
+                let fieldLocal = NSRect(
+                    x: iconLocal.maxX + 6,
+                    y: rowRect.midY - 11,
+                    width: max(140, min(rowRect.width - 60, 280)),
+                    height: 22
+                )
+                let prepare: () -> (() -> Void) = { [weak self] in
+                    return { [weak self] in self?.setNewFolderPlaceholder(false) }
+                }
+                return InlineEditAnchor(
+                    hostView: clipView,
+                    fieldRect: clipView.convert(fieldLocal, from: tableView),
+                    iconRect: clipView.convert(iconLocal, from: tableView),
+                    alignment: .left,
+                    fontSize: 13,
+                    textColor: .labelColor,
+                    prepare: prepare
+                )
+            }
+        }
+
+        private func setNewFolderPlaceholder(_ on: Bool) {
+            guard hasNewFolderPlaceholder != on else { return }
+            hasNewFolderPlaceholder = on
+            guard let tableView else { return }
+            isApplyingSelection = true
+            tableView.reloadData()
+            let indexes = IndexSet(rows.indices.filter { model?.selection.contains(rows[$0].entry.id) == true })
+            if tableView.selectedRowIndexes != indexes {
+                tableView.selectRowIndexes(indexes, byExtendingSelection: false)
+            }
+            if let scrollView {
+                let rowHeight = tableView.rowHeight + tableView.intercellSpacing.height
+                let contentHeight = CGFloat(rows.count + (hasNewFolderPlaceholder ? 1 : 0)) * rowHeight
+                let viewport = scrollView.contentView.bounds
+                tableView.frame = NSRect(
+                    x: 0,
+                    y: 0,
+                    width: viewport.width,
+                    height: max(contentHeight, viewport.height)
+                )
+            }
+            if on {
+                tableView.scrollRowToVisible(rows.count)
+            }
+            isApplyingSelection = false
+        }
+
+        func contextMenu(row: Int?, event: NSEvent) {
+            guard let model, let tableView else { return }
             guard let row, rows.indices.contains(row) else {
                 model.selection = []
                 tableView.deselectAll(nil)
-                return contextMenuController?.menu(for: nil)
+                contextMenuController?.present(for: nil, at: event, in: tableView)
+                return
             }
             let entry = rows[row].entry
             if !model.selection.contains(entry.id) {
                 model.selection = [entry.id]
                 tableView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
             }
-            return contextMenuController?.menu(for: entry)
+            contextMenuController?.present(for: entry, at: event, in: tableView)
         }
 
         @objc func contextOpen() {
@@ -549,6 +738,9 @@ struct ArchiveTableView: NSViewRepresentable {
 }
 
 final class ArchiveTableRowView: NSTableRowView {
+    var isDropTargetRow = false {
+        didSet { if oldValue != isDropTargetRow { needsDisplay = true } }
+    }
     private var isHovered = false
     private var hoverTrackingArea: NSTrackingArea?
 
@@ -606,13 +798,31 @@ final class ArchiveTableRowView: NSTableRowView {
         bounds.fill()
         let rect = bounds.insetBy(dx: 4, dy: 2)
         let path = NSBezierPath(roundedRect: rect, xRadius: 8, yRadius: 8)
-        if isSelected {
+        if isDropTargetRow {
+            OneZipTheme.nsAccent.withAlphaComponent(isSelected ? 0.20 : 0.14).setFill()
+            path.fill()
+        } else if isSelected {
             Self.selectedFill.setFill()
             path.fill()
         } else if isHovered {
             Self.hoverFill.setFill()
             path.fill()
         }
+        if isDropTargetRow {
+            let border = NSBezierPath(
+                roundedRect: rect.insetBy(dx: 1, dy: 1),
+                xRadius: 8,
+                yRadius: 8
+            )
+            border.lineWidth = 2
+            OneZipTheme.nsAccent.withAlphaComponent(0.9).setStroke()
+            border.stroke()
+        }
+    }
+
+    func animateJelly() {
+        wantsLayer = true
+        OneZipDropFeedback.playJelly(on: layer)
     }
 
     override func drawSelection(in dirtyRect: NSRect) {
@@ -782,6 +992,14 @@ private final class ArchiveNameCellView: NSTableCellView {
             archiveIcon.image = image
             archiveIcon.contentTintColor = nil
         }
+    }
+
+    func nameLabelRect(in targetView: NSView) -> NSRect {
+        targetView.convert(label.bounds, from: label)
+    }
+
+    func setInlineEditingHidden(_ hidden: Bool) {
+        label.isHidden = hidden
     }
 
     override func updateTrackingAreas() {

@@ -11,6 +11,8 @@ struct BrowserChromeFooter: View {
                 runningOperation
             } else {
                 actionButtons
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(2)
             }
 
             Spacer(minLength: 12)
@@ -20,6 +22,7 @@ struct BrowserChromeFooter: View {
                     .font(.system(size: 12))
                     .foregroundStyle(Color(hex: 0xB26B00))
                     .lineLimit(1)
+                    .layoutPriority(1)
                     .help(notice)
             }
 
@@ -28,9 +31,10 @@ struct BrowserChromeFooter: View {
                 .foregroundStyle(OneZipTheme.textMuted)
                 .lineLimit(1)
                 .truncationMode(.tail)
+                .layoutPriority(0)
                 .help(footerStatusText)
         }
-        .padding(.horizontal, 24)
+        .padding(.horizontal, 20)
         .frame(height: 58)
         .background(OneZipTheme.windowBackground)
     }
@@ -96,6 +100,7 @@ struct BrowserChromeFooter: View {
             previewButton
             pinButton
         }
+        .fixedSize(horizontal: true, vertical: false)
     }
 
     private var extractButton: some View {
@@ -156,10 +161,13 @@ struct BrowserChromeFooter: View {
                     .font(.system(size: 16, weight: .regular))
                 Text("预览")
                     .font(.system(size: 15, weight: .medium))
+                    .lineLimit(1)
                 Text("空格")
                     .font(.system(size: 12))
+                    .lineLimit(1)
                     .opacity(0.85)
             }
+            .fixedSize(horizontal: true, vertical: false)
             .foregroundStyle(
                 enabled ? OneZipTheme.previewSelectedText : OneZipTheme.disabledText
             )

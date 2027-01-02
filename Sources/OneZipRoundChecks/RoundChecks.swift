@@ -804,23 +804,38 @@ struct OneZipRoundChecks {
             entries: entries,
             selectedPaths: ["a.txt"],
             rule: BatchRenameRule(
-                findText: "a",
-                replacementText: "B",
-                numberingEnabled: true,
-                startNumber: 3,
-                numberDigits: 2
+                mode: .format,
+                nameFormat: .nameAndIndex,
+                customFormat: "B",
+                startNumber: 3
             )
         )
         try require(renamed.isValid, "批量重命名计划无效")
         try require(
-            renamed.items.first?.newPath == "B03.txt",
-            "批量重命名规则或序号格式错误"
+            renamed.items.first?.newPath == "B 3.txt",
+            "访达式格式批量重命名规则或序号错误"
         )
+
+        let replaced = BatchRenamePlanner.makePlan(
+            entries: entries,
+            selectedPaths: ["a.txt"],
+            rule: BatchRenameRule(mode: .replace, findText: "a", replacementText: "b")
+        )
+        try require(
+            !replaced.isValid,
+            "批量重命名未检测与未选中项重名"
+        )
+        let added = BatchRenamePlanner.makePlan(
+            entries: entries,
+            selectedPaths: ["a.txt"],
+            rule: BatchRenameRule(mode: .add, addedText: "pre-", addPosition: .before)
+        )
+        try require(added.items.first?.newPath == "pre-a.txt", "添加文本未在扩展名前添加")
 
         let conflicting = BatchRenamePlanner.makePlan(
             entries: entries,
             selectedPaths: ["a.txt"],
-            rule: BatchRenameRule(findText: "a", replacementText: "b")
+            rule: BatchRenameRule(mode: .replace, findText: "a", replacementText: "b")
         )
         try require(!conflicting.isValid, "批量重命名未检测重复路径")
     }

@@ -52,7 +52,9 @@ public struct ArchiveEntry: Identifiable, Hashable, Sendable {
         linkTarget: String? = nil,
         packedSize: Int64? = nil
     ) {
-        let trimmed = path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        // 只去掉末尾的目录分隔符；开头的 "/" 必须保留给路径校验器拒绝绝对路径。
+        var trimmed = path
+        while trimmed.hasSuffix("/") { trimmed.removeLast() }
         self.path = trimmed
         self.name = (trimmed as NSString).lastPathComponent
         self.parentPath = (trimmed as NSString).deletingLastPathComponent

@@ -1,5 +1,6 @@
 import AppKit
 import OneZipCore
+import QuartzCore
 import SwiftUI
 
 extension Notification.Name {
@@ -42,6 +43,8 @@ struct ArchiveColumnsView: NSViewRepresentable {
         private var directoryPaths: Set<String> = []
         private var archivePath: String?
         private var searchActive = false
+        private var cachedSearchQuery: String?
+        private var cachedSearchEntries: [ArchiveEntry] = []
 
         private var columnViews: [String: ArchiveColumnView] = [:]
         private var orderedColumns: [ArchiveColumnView] = []
@@ -49,10 +52,12 @@ struct ArchiveColumnsView: NSViewRepresentable {
 
         private let promiseStore = ArchivePromiseStore()
         private var contextMenuController: ArchiveContextMenuController?
+        private let inlineAnchorToken = UUID()
         private var arrowObserver: NSObjectProtocol?
         private var ignoreSelectionChanges = false
         private var lastScrollToken = UUID()
         private weak var dropTargetColumn: ArchiveColumnView?
+        private var pendingJellyPath: String?
         private var dropTargetRow: Int?
         private weak var activeDragTableView: NSTableView?
         private var activeDragRowIndexes: IndexSet?
@@ -106,12 +111,16 @@ struct ArchiveColumnsView: NSViewRepresentable {
             if contextMenuController == nil {
                 contextMenuController = ArchiveContextMenuController(model: model)
             }
+            model.registerInlineAnchorProvider(inlineAnchorToken) { [weak self] kind in
+                self?.inlineAnchor(for: kind)
+            }
             guard let container else { return }
 
             let newArchivePath = model.archive?.url.standardizedFileURL.path
             let newSearchActive = model.searchActive
             let newEntries = model.archive?.entries ?? []
-            let dataChanged = newEntries != entries
+            let entriesChanged = newEntries != entries
+            let dataChanged = entriesChanged
                 || newSearchActive != searchActive
                 || newArchivePath != archivePath
 
@@ -122,12 +131,17 @@ struct ArchiveColumnsView: NSViewRepresentable {
             searchActive = newSearchActive
             entries = newEntries
 
-            var grouped = Dictionary(grouping: entries, by: \.parentPath)
-            for key in grouped.keys {
-                grouped[key]?.sort(by: Self.entrySort)
+            // 选择变化等普通刷新也会进入这里；只在归档内容变化时重新分组和排序，避免大目录反复全量计算。
+            if entriesChanged || children.isEmpty && !entries.isEmpty {
+                var grouped = Dictionary(grouping: entries, by: \.parentPath)
+                for key in grouped.keys {
+                    grouped[key]?.sort(by: Self.entrySort)
+                }
+                children = grouped
+                directoryPaths = Set(entries.filter(\.isDirectory).map(\.path))
+                cachedSearchQuery = nil
+                cachedSearchEntries = []
             }
-            children = grouped
-            directoryPaths = Set(entries.filter(\.isDirectory).map(\.path))
 
             let specs = buildSpecs(model: model)
             let oldKeys = orderedColumns.map(\.key)
@@ -138,6 +152,7 @@ struct ArchiveColumnsView: NSViewRepresentable {
 
             syncColumnViews(specs: specs, forceReload: dataChanged)
             syncSelectionAndAppearance(model: model)
+            animatePendingJellyIfNeeded()
 
             if container.bounds.width > 0, container.bounds.height > 0 {
                 layoutColumns(preserveScroll: true, scrollToLast: shouldScrollToLast)
@@ -152,16 +167,24 @@ struct ArchiveColumnsView: NSViewRepresentable {
 
         private func buildSpecs(model: AppModel) -> [ColumnSpec] {
             if model.searchActive {
-                let query = model.searchText.folding(
-                    options: [.caseInsensitive, .diacriticInsensitive],
-                    locale: .current
-                )
-                let filtered = entries.filter {
-                    $0.path.folding(
+                let filtered: [ArchiveEntry]
+                if cachedSearchQuery == model.searchText {
+                    filtered = cachedSearchEntries
+                } else {
+                    let query = model.searchText.folding(
                         options: [.caseInsensitive, .diacriticInsensitive],
                         locale: .current
-                    ).contains(query)
-                }.sorted(by: Self.entrySort)
+                    )
+                    let computed = entries.filter {
+                        $0.path.folding(
+                            options: [.caseInsensitive, .diacriticInsensitive],
+                            locale: .current
+                        ).contains(query)
+                    }.sorted(by: Self.entrySort)
+                    cachedSearchQuery = model.searchText
+                    cachedSearchEntries = computed
+                    filtered = computed
+                }
                 return [
                     ColumnSpec(
                         key: "search",
@@ -243,19 +266,15 @@ struct ArchiveColumnsView: NSViewRepresentable {
                         guard let self, let column else { return }
                         self.openRow(row, in: column)
                     }
-                    table.onRenameRow = { [weak self, weak column] row, point in
-                        guard let self, let column else { return }
-                        self.beginRename(row: row, in: column, at: point)
-                    }
                     table.onDragEnded = { [weak self] operation in
                         self?.dragEnded(operation)
                     }
                     table.onDragExit = { [weak self] in
                         self?.clearDropPreview()
                     }
-                    table.onContextMenu = { [weak self, weak column] row in
-                        guard let self, let column else { return nil }
-                        return self.contextMenu(row: row, in: column)
+                    table.onContextMenu = { [weak self, weak column] row, event in
+                        guard let self, let column else { return }
+                        self.contextMenu(row: row, in: column, event: event)
                     }
                     columnViews[spec.key] = column
                     columnOwners[ObjectIdentifier(table)] = column
@@ -520,21 +539,6 @@ struct ArchiveColumnsView: NSViewRepresentable {
             model.enter(column.entries[row])
         }
 
-        private func beginRename(
-            row: Int,
-            in column: ArchiveColumnView,
-            at screenPoint: NSPoint
-        ) {
-            guard let model,
-                  model.canEditCurrentArchive,
-                  !model.isBusy,
-                  column.entries.indices.contains(row)
-            else { return }
-            let entry = column.entries[row]
-            model.selection = [entry.id]
-            model.beginInlineRename(entry, at: screenPoint)
-        }
-
         private func dragEnded(_ operation: NSDragOperation) {
             activeDragTableView = nil
             activeDragRowIndexes = nil
@@ -548,20 +552,103 @@ struct ArchiveColumnsView: NSViewRepresentable {
             model.endInternalDrag()
         }
 
-        private func contextMenu(row: Int?, in column: ArchiveColumnView) -> NSMenu? {
-            guard let model else { return nil }
+        private func inlineAnchor(for kind: InlineEditKind) -> InlineEditAnchor? {
+            guard let container,
+                  let window = container.window,
+                  window === NSApp.keyWindow || (NSApp.keyWindow == nil && window.isMainWindow) else { return nil }
+            switch kind {
+            case .rename:
+                guard let model,
+                      model.selectedEntries.count == 1,
+                      let entry = model.selectedEntries.first else { return nil }
+                let column = orderedColumns.first(where: { $0.columnPath == entry.parentPath })
+                    ?? orderedColumns.first(where: { $0.entries.contains(where: { $0.id == entry.id }) })
+                guard let column,
+                      let row = column.entries.firstIndex(where: { $0.id == entry.id }),
+                      let clipView = column.scrollView.contentView as NSView? else { return nil }
+                if let cell = column.tableView.view(atColumn: 0, row: row, makeIfNecessary: false) as? ArchiveColumnCellView {
+                    let rect = clipView.convert(cell.nameLabelRect(in: column.tableView), from: column.tableView)
+                    let prepare: () -> (() -> Void) = { [weak cell] in
+                        cell?.setInlineEditingHidden(true)
+                        return { [weak cell] in cell?.setInlineEditingHidden(false) }
+                    }
+                    return InlineEditAnchor(
+                        hostView: clipView,
+                        fieldRect: rect,
+                        iconRect: nil,
+                        alignment: .left,
+                        fontSize: 13,
+                        textColor: .labelColor,
+                        prepare: prepare
+                    )
+                }
+                let rowRect = column.tableView.rect(ofRow: row)
+                let fallback = NSRect(
+                    x: rowRect.minX + 28,
+                    y: rowRect.midY - 11,
+                    width: max(100, min(rowRect.width - 40, 230)),
+                    height: 22
+                )
+                return InlineEditAnchor(
+                    hostView: clipView,
+                    fieldRect: clipView.convert(fallback, from: column.tableView),
+                    iconRect: nil,
+                    alignment: .left,
+                    fontSize: 13,
+                    textColor: .labelColor,
+                    prepare: nil
+                )
+            case .newFolder:
+                guard let column = orderedColumns.last(where: { $0.isLast && !$0.isSearch })
+                    ?? orderedColumns.last else { return nil }
+                let clipView = column.scrollView.contentView
+                // 在表格里真正追加一行占位行，输入框就落在末尾新行上，不再悬浮盖住已有项目。
+                column.setNewFolderPlaceholder(true)
+                let table = column.tableView
+                table.layoutSubtreeIfNeeded()
+                let row = column.entries.count
+                table.scrollRowToVisible(row)
+                table.layoutSubtreeIfNeeded()
+                let rowRect = table.rect(ofRow: row)
+                let iconLocal = NSRect(x: 12, y: rowRect.midY - 9, width: 18, height: 18)
+                let fieldLocal = NSRect(
+                    x: iconLocal.maxX + 8,
+                    y: rowRect.midY - 11,
+                    width: max(140, min(rowRect.width - 50, 280)),
+                    height: 22
+                )
+                let prepare: () -> (() -> Void) = { [weak column] in
+                    return { [weak column] in column?.setNewFolderPlaceholder(false) }
+                }
+                return InlineEditAnchor(
+                    hostView: clipView,
+                    fieldRect: clipView.convert(fieldLocal, from: table),
+                    iconRect: clipView.convert(iconLocal, from: table),
+                    alignment: .left,
+                    fontSize: 13,
+                    textColor: .labelColor,
+                    prepare: prepare
+                )
+            }
+        }
+
+        private func contextMenu(row: Int?, in column: ArchiveColumnView, event: NSEvent) {
+            guard let model else { return }
             guard let row, column.entries.indices.contains(row) else {
                 model.selection = []
-                return contextMenuController?.menu(
+                contextMenuController?.present(
                     for: nil,
-                    columnPath: column.isSearch ? nil : column.columnPath
+                    columnPath: column.isSearch ? nil : column.columnPath,
+                    at: event,
+                    in: column.tableView
                 )
+                return
             }
             let entry = column.entries[row]
             if !model.selection.contains(entry.id) {
                 model.selection = [entry.id]
             }
-            return contextMenuController?.menu(for: entry)
+            contextMenuController?.present(for: entry, at: event, in: column.tableView)
         }
 
         private func handleArrowKey(_ keyCode: UInt16) {
@@ -593,7 +680,8 @@ struct ArchiveColumnsView: NSViewRepresentable {
         // MARK: - NSTableViewDataSource
 
         func numberOfRows(in tableView: NSTableView) -> Int {
-            columnOwner(for: tableView)?.entries.count ?? 0
+            guard let column = columnOwner(for: tableView) else { return 0 }
+            return column.entries.count + (column.hasNewFolderPlaceholder ? 1 : 0)
         }
 
         func tableView(
@@ -620,10 +708,17 @@ struct ArchiveColumnsView: NSViewRepresentable {
             viewFor tableColumn: NSTableColumn?,
             row: Int
         ) -> NSView? {
-            guard let model,
-                  let column = columnOwner(for: tableView),
-                  column.entries.indices.contains(row)
-            else { return nil }
+            guard let model, let column = columnOwner(for: tableView) else { return nil }
+            if row >= column.entries.count {
+                let id = NSUserInterfaceItemIdentifier("ArchiveColumnPlaceholderCell")
+                if let reused = tableView.makeView(withIdentifier: id, owner: nil) as? NSTableCellView {
+                    return reused
+                }
+                let cell = NSTableCellView()
+                cell.identifier = id
+                return cell
+            }
+            guard column.entries.indices.contains(row) else { return nil }
             let identifier = NSUserInterfaceItemIdentifier("ArchiveColumnCell")
             let cell: ArchiveColumnCellView
             if let reused = tableView.makeView(withIdentifier: identifier, owner: nil)
@@ -806,12 +901,15 @@ struct ArchiveColumnsView: NSViewRepresentable {
             else { return false }
 
             let destinationPath: String
+            let droppedOnFolder: Bool
             if dropOperation == .on,
                column.entries.indices.contains(row),
                column.entries[row].isDirectory {
                 destinationPath = column.entries[row].path
+                droppedOnFolder = true
             } else {
                 destinationPath = column.columnPath
+                droppedOnFolder = false
             }
             let destinationVisible = destinationPath.isEmpty
                 || model.currentPath == destinationPath
@@ -836,9 +934,42 @@ struct ArchiveColumnsView: NSViewRepresentable {
                 to: destinationPath,
                 copy: NSEvent.modifierFlags.contains(.option),
                 archive: archive,
-                selectTransferredEntries: destinationVisible
+                selectTransferredEntries: destinationVisible,
+                onSuccess: { [weak self] in
+                    guard droppedOnFolder else { return }
+                    self?.scheduleJelly(for: destinationPath)
+                }
             )
             return true
+        }
+
+        private func scheduleJelly(for path: String) {
+            pendingJellyPath = path
+            DispatchQueue.main.async { [weak self] in
+                self?.animatePendingJellyIfNeeded()
+            }
+        }
+
+        private func animatePendingJellyIfNeeded() {
+            guard let pendingJellyPath else { return }
+            let parentPath: String
+            if let slash = pendingJellyPath.lastIndex(of: "/") {
+                parentPath = String(pendingJellyPath[..<slash])
+            } else {
+                parentPath = ""
+            }
+            guard let column = orderedColumns.first(where: {
+                !$0.isSearch && $0.columnPath == parentPath
+            }),
+                  let index = column.entries.firstIndex(where: {
+                      $0.path == pendingJellyPath && $0.isDirectory
+                  }),
+                  let rowView = column.tableView.rowView(
+                      atRow: index,
+                      makeIfNecessary: false
+                  ) as? ArchiveColumnRowView else { return }
+            self.pendingJellyPath = nil
+            rowView.animateJelly()
         }
 
         // MARK: - Drop feedback
@@ -1160,6 +1291,7 @@ final class ArchiveColumnView: NSView {
     }
     var placeholderText: String?
     var hasPlaceholder = false
+    var hasNewFolderPlaceholder = false
     var onScroll: (() -> Void)?
     private(set) var dropTargetRow: Int?
 
@@ -1270,7 +1402,8 @@ final class ArchiveColumnView: NSView {
             scrollView.frame = scrollFrame
         }
 
-        let rowTotal = CGFloat(entries.count) * (rowHeight + rowSpacing)
+        let rowCount = entries.count + (hasNewFolderPlaceholder ? 1 : 0)
+        let rowTotal = CGFloat(rowCount) * (rowHeight + rowSpacing)
         let contentHeight = max(height, rowTotal + 8)
         let tableFrame = NSRect(x: 0, y: 0, width: innerWidth, height: contentHeight)
         if tableView.frame != tableFrame {
@@ -1299,6 +1432,19 @@ final class ArchiveColumnView: NSView {
                 to: NSPoint(x: 0, y: max(0, contentHeight - height))
             )
             scrollView.reflectScrolledClipView(columnClip)
+        }
+    }
+
+    func setNewFolderPlaceholder(_ on: Bool) {
+        guard hasNewFolderPlaceholder != on else { return }
+        hasNewFolderPlaceholder = on
+        tableView.reloadData()
+        needsLayout = true
+        layoutSubtreeIfNeeded()
+        layoutContent()
+        if on {
+            let row = entries.count
+            tableView.scrollRowToVisible(row)
         }
     }
 
@@ -1376,52 +1522,18 @@ final class ArchiveColumnView: NSView {
 final class ArchiveColumnTableView: NSTableView {
     var columnKey = ""
     var onDoubleClickRow: ((Int) -> Void)?
-    var onRenameRow: ((Int, NSPoint) -> Void)?
     var onDragEnded: ((NSDragOperation) -> Void)?
     var onDragExit: (() -> Void)?
-    var onContextMenu: ((Int?) -> NSMenu?)?
+    var onContextMenu: ((Int?, NSEvent) -> Void)?
     var lastClickedRow = -1
     private(set) var isDragSessionActive = false
 
-    private var pendingRenameRow = -1
-    private var pendingRenamePoint = NSPoint.zero
-    private var pendingRenameWorkItem: DispatchWorkItem?
     private var selectionOrigin: NSPoint?
     private var initialSelection = IndexSet()
     private let rubberBandView = ArchiveColumnRubberBandView()
 
-    private func cancelPendingRename() {
-        pendingRenameWorkItem?.cancel()
-        pendingRenameWorkItem = nil
-        pendingRenameRow = -1
-    }
-
     func noteDragSessionBegan() {
         isDragSessionActive = true
-        pendingRenameRow = -1
-        pendingRenameWorkItem?.cancel()
-        pendingRenameWorkItem = nil
-    }
-
-    private func scheduleRenameIfNeeded() {
-        guard !isDragSessionActive else {
-            pendingRenameRow = -1
-            pendingRenameWorkItem?.cancel()
-            pendingRenameWorkItem = nil
-            return
-        }
-        guard pendingRenameRow >= 0, pendingRenameRow < numberOfRows else { return }
-        let row = pendingRenameRow
-        let point = pendingRenamePoint
-        pendingRenameWorkItem?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            guard let self, !self.isDragSessionActive, self.pendingRenameRow == row else { return }
-            self.pendingRenameRow = -1
-            self.pendingRenameWorkItem = nil
-            self.onRenameRow?(row, point)
-        }
-        pendingRenameWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.28, execute: work)
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -1429,30 +1541,16 @@ final class ArchiveColumnTableView: NSTableView {
         let clickedRow = row(at: point)
         lastClickedRow = clickedRow
 
-        if event.clickCount == 2 {
-            cancelPendingRename()
-            if clickedRow >= 0 {
-                onDoubleClickRow?(clickedRow)
-                return
-            }
+        if event.clickCount == 2, clickedRow >= 0 {
+            onDoubleClickRow?(clickedRow)
+            return
         }
 
         guard clickedRow == -1 else {
             window?.makeFirstResponder(self)
-            if event.clickCount == 1,
-               selectedRowIndexes.contains(clickedRow),
-               event.modifierFlags.intersection([.command, .shift, .option, .control]).isEmpty,
-               let window = event.window {
-                pendingRenameRow = clickedRow
-                pendingRenamePoint = window.convertPoint(toScreen: event.locationInWindow)
-            } else {
-                cancelPendingRename()
-            }
             super.mouseDown(with: event)
-            scheduleRenameIfNeeded()
             return
         }
-        cancelPendingRename()
 
         window?.makeFirstResponder(self)
         selectionOrigin = point
@@ -1495,10 +1593,13 @@ final class ArchiveColumnTableView: NSTableView {
     }
 
     override func mouseUp(with event: NSEvent) {
+        guard selectionOrigin != nil else {
+            super.mouseUp(with: event)
+            return
+        }
         selectionOrigin = nil
         initialSelection = IndexSet()
         rubberBandView.removeFromSuperview()
-        super.mouseUp(with: event)
     }
 
     override func keyDown(with event: NSEvent) {
@@ -1516,10 +1617,17 @@ final class ArchiveColumnTableView: NSTableView {
         super.keyDown(with: event)
     }
 
+    override func rightMouseDown(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        let clickedRow = row(at: point)
+        onContextMenu?(clickedRow >= 0 ? clickedRow : nil, event)
+    }
+
     override func menu(for event: NSEvent) -> NSMenu? {
         let point = convert(event.locationInWindow, from: nil)
         let clickedRow = row(at: point)
-        return onContextMenu?(clickedRow >= 0 ? clickedRow : nil)
+        onContextMenu?(clickedRow >= 0 ? clickedRow : nil, event)
+        return nil
     }
 
     override func draggingSession(
@@ -1583,12 +1691,6 @@ final class ArchiveColumnRowView: NSTableRowView {
         alpha: 1
     )
     private static let hoverFill = NSColor(calibratedWhite: 0, alpha: 0.035)
-    private static let dropFill = NSColor(
-        calibratedRed: 0xF0 / 255.0,
-        green: 0xEA / 255.0,
-        blue: 0xFE / 255.0,
-        alpha: 1
-    )
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -1625,7 +1727,7 @@ final class ArchiveColumnRowView: NSTableRowView {
         let rect = bounds
         let path = NSBezierPath(roundedRect: rect, xRadius: 8, yRadius: 8)
         if isDropTargetRow && !isSelectedRow && !isPathRow {
-            Self.dropFill.setFill()
+            OneZipTheme.nsAccent.withAlphaComponent(0.14).setFill()
             path.fill()
         } else if isSelectedRow {
             let isKey = window?.isKeyWindow ?? true
@@ -1648,6 +1750,11 @@ final class ArchiveColumnRowView: NSTableRowView {
             (isSelectedRow ? NSColor.white : OneZipTheme.nsAccent).setStroke()
             border.stroke()
         }
+    }
+
+    func animateJelly() {
+        wantsLayer = true
+        OneZipDropFeedback.playJelly(on: layer)
     }
 
     override func drawSelection(in dirtyRect: NSRect) {
@@ -1768,6 +1875,18 @@ final class ArchiveColumnCellView: NSTableCellView {
             width: labelWidth,
             height: 18
         )
+    }
+
+    func nameLabelRect(in targetView: NSView) -> NSRect {
+        targetView.convert(nameLabel.bounds, from: nameLabel)
+    }
+
+    func setInlineEditingHidden(_ hidden: Bool) {
+        nameLabel.isHidden = hidden
+    }
+
+    var labelTextColor: NSColor {
+        nameLabel.textColor ?? .labelColor
     }
 
     func configure(

@@ -200,8 +200,27 @@ public final class ArchiveEngine: @unchecked Sendable {
             var pendingBatch: [ArchiveEntry] = []
             var pendingBytes = 0
             var totalParsed = 0
+            var sawUnsafePath = false
+
+            func acceptParsedEntry(_ entry: ArchiveEntry) {
+                guard !sawUnsafePath else { return }
+                guard ArchivePathValidator.isSafe(entry.path) else {
+                    sawUnsafePath = true
+                    pendingBatch.removeAll(keepingCapacity: false)
+                    pendingBytes = 0
+                    state.lock.lock()
+                    if state.readError == nil {
+                        state.readError = ArchiveError.failed("压缩包包含不安全路径，OneZip 已阻止打开。")
+                    }
+                    state.lock.unlock()
+                    return
+                }
+                pendingBatch.append(entry)
+                pendingBytes += entry.path.utf8.count + 64
+            }
 
             func flushBatch(force: Bool) {
+                guard !sawUnsafePath else { return }
                 guard !pendingBatch.isEmpty, force || pendingBatch.count >= 200 || pendingBytes >= 256 * 1024 else { return }
                 let batch = pendingBatch
                 pendingBatch = []
@@ -213,8 +232,7 @@ public final class ArchiveEngine: @unchecked Sendable {
                 if line.hasPrefix("Path = ") {
                     if !currentBlock.isEmpty {
                         if let entry = ArchiveEntryParser.parse(blockLines: currentBlock) {
-                            pendingBatch.append(entry)
-                            pendingBytes += entry.path.utf8.count + 64
+                            acceptParsedEntry(entry)
                         }
                     }
                     currentBlock = [line]
@@ -252,7 +270,7 @@ public final class ArchiveEngine: @unchecked Sendable {
                 handleLine(String(line.drop(while: { $0 == "\r" })))
             }
             if !currentBlock.isEmpty, let entry = ArchiveEntryParser.parse(blockLines: currentBlock) {
-                pendingBatch.append(entry)
+                acceptParsedEntry(entry)
             }
             flushBatch(force: true)
         }

@@ -2,66 +2,24 @@ import AppKit
 
 final class ArchiveSelectionTableView: NSTableView {
     var onDoubleClickRow: ((Int) -> Void)?
-    var onRenameRow: ((Int, NSPoint) -> Void)?
-    private var pendingRenameRow = -1
-    private var pendingRenamePoint = NSPoint.zero
     var onDragEnded: ((NSDragOperation) -> Void)?
-    var onContextMenu: ((Int?) -> NSMenu?)?
+    var onDropTargetCleared: (() -> Void)?
+    var onContextMenu: ((Int?, NSEvent) -> Void)?
     private var selectionOrigin: NSPoint?
     private var initialSelection = IndexSet()
     private let rubberBandView = RubberBandSelectionView()
 
-    private var pendingRenameWorkItem: DispatchWorkItem?
-
-    private func cancelPendingRename() {
-        pendingRenameWorkItem?.cancel()
-        pendingRenameWorkItem = nil
-        pendingRenameRow = -1
-    }
-
-    private func scheduleRenameIfNeeded() {
-        guard pendingRenameRow >= 0, pendingRenameRow < numberOfRows else { return }
-        let row = pendingRenameRow
-        let point = pendingRenamePoint
-        pendingRenameWorkItem?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            guard let self, self.pendingRenameRow == row else { return }
-            self.pendingRenameRow = -1
-            self.pendingRenameWorkItem = nil
-            self.onRenameRow?(row, point)
-        }
-        pendingRenameWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.28, execute: work)
-    }
-
     override func mouseDown(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
-        if event.clickCount == 2 {
-            cancelPendingRename()
-            let clickedRow = row(at: point)
-            if clickedRow >= 0 {
-                onDoubleClickRow?(clickedRow)
-                return
-            }
-        }
         let clickedRow = row(at: point)
-        guard clickedRow == -1 else {
-            if event.clickCount == 1,
-               selectedRowIndexes.contains(clickedRow),
-               event.modifierFlags.intersection([.command, .shift, .option, .control]).isEmpty,
-               let window = event.window {
-                pendingRenameRow = clickedRow
-                pendingRenamePoint = window.convertPoint(toScreen: event.locationInWindow)
-            } else {
-                cancelPendingRename()
-            }
-            super.mouseDown(with: event)
-            // NSTableView 在 super.mouseDown 内部完成鼠标跟踪，mouseUp 不一定会回调；
-            // 延迟到双击判定窗口之后再弹出重命名浮层。
-            scheduleRenameIfNeeded()
+        if event.clickCount == 2, clickedRow >= 0 {
+            onDoubleClickRow?(clickedRow)
             return
         }
-        cancelPendingRename()
+        guard clickedRow == -1 else {
+            super.mouseDown(with: event)
+            return
+        }
 
         window?.makeFirstResponder(self)
         selectionOrigin = point
@@ -104,16 +62,26 @@ final class ArchiveSelectionTableView: NSTableView {
     }
 
     override func mouseUp(with event: NSEvent) {
+        guard selectionOrigin != nil else {
+            super.mouseUp(with: event)
+            return
+        }
         selectionOrigin = nil
         initialSelection = IndexSet()
         rubberBandView.removeFromSuperview()
-        super.mouseUp(with: event)
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        let clickedRow = row(at: point)
+        onContextMenu?(clickedRow >= 0 ? clickedRow : nil, event)
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
         let point = convert(event.locationInWindow, from: nil)
         let clickedRow = row(at: point)
-        return onContextMenu?(clickedRow >= 0 ? clickedRow : nil)
+        onContextMenu?(clickedRow >= 0 ? clickedRow : nil, event)
+        return nil
     }
 
     override func draggingSession(
@@ -123,6 +91,16 @@ final class ArchiveSelectionTableView: NSTableView {
     ) {
         super.draggingSession(session, endedAt: screenPoint, operation: operation)
         onDragEnded?(operation)
+    }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        super.draggingExited(sender)
+        onDropTargetCleared?()
+    }
+
+    override func draggingEnded(_ sender: NSDraggingInfo) {
+        super.draggingEnded(sender)
+        onDropTargetCleared?()
     }
 }
 
